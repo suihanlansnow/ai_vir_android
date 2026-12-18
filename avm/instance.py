@@ -429,11 +429,12 @@ def start(
 
     boot_timeout = timeout or int(cfg.defaults["boot_timeout"])
     print(f"等待系统启动（最长 {boot_timeout}s）...")
-    booted, info = _wait_boot(cfg, record, proc.pid, boot_timeout)
+    booted, info = _wait_boot(cfg, record, proc.pid, boot_timeout, wait_ui=not headless)
     if booted:
         record["booted_at"] = datetime.now().isoformat(timespec="seconds")
         record["boot_ready_s"] = info.get("boot_ready_s")
         record["ui_ready_s"] = info.get("ui_ready_s")
+        record["home_ready_s"] = info.get("home_ready_s")
         record["dirty_shutdown"] = False
         record["health_fail"] = 0
         store.put(cfg, name, record)
@@ -441,7 +442,8 @@ def start(
         extra = ""
         if info.get("boot_ready_s"):
             extra = f"（引导 {info['boot_ready_s']}s"
-            extra += f"，UI 就绪 {info['ui_ready_s']}s）" if info.get("ui_ready_s") else "）"
+            extra += f"，UI 就绪 {info['ui_ready_s']}s" if info.get("ui_ready_s") else ""
+            extra += f"，桌面就绪 {info['home_ready_s']}s）" if info.get("home_ready_s") else "）"
         print(f"已就绪: {record['adb_serial']}{extra}")
         return record
 
@@ -466,8 +468,12 @@ def start(
     raise RuntimeFailure(f"{state_text}，日志 {log_file} 末尾:\n{recent}")
 
 
-def _wait_boot(cfg: Config, record: dict, pid: int, timeout: int) -> tuple[bool, dict]:
-    """两段等待：系统引导完成 → window 服务可用，分别记录耗时。"""
+def _wait_boot(cfg: Config, record: dict, pid: int, timeout: int,
+               wait_ui: bool = True) -> tuple[bool, dict]:
+    """两段等待：系统引导完成 → window 服务可用，分别记录耗时。
+
+    :param wait_ui: 为 True 时额外等待桌面接管焦点（排除 FallbackHome 占位屏）。
+    """
     serial_id = adb.serial(record)
     created = record.get("pid_create")
     started = time.time()
@@ -536,7 +542,34 @@ def _wait_boot(cfg: Config, record: dict, pid: int, timeout: int) -> tuple[bool,
         adb.run(cfg, ["shell", "input", "keyevent", "82"], serial_id, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return True, {"boot_ready_s": boot_ready_s, "ui_ready_s": ui_ready_s}
+
+    # boot_completed 与 window 服务就绪时，Android 13 仍可能停在
+    # com.android.settings/.FallbackHome（画面是“Pixel is starting...”的深色占位），
+    # 用户会误判成黑屏。有窗口时等桌面真正接管焦点再返回；headless 无画面可看，
+    # 跳过以免拖慢多开启动。
+    home_ready_s = None
+    if wait_ui:
+        home_deadline = time.time() + min(120, max(10, timeout - (time.time() - started)))
+        while time.time() < home_deadline:
+            if not _pid_alive(pid, created):
+                return False, {"reason": "exited"}
+            try:
+                proc = adb.run(
+                    cfg,
+                    ["shell", "dumpsys window 2>/dev/null | grep mCurrentFocus | head -n 1"],
+                    serial_id,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                time.sleep(2)
+                continue
+            focus = (proc.stdout or "").strip()
+            if focus and "FallbackHome" not in focus and "Starting" not in focus:
+                home_ready_s = round(time.time() - started, 1)
+                break
+            time.sleep(2)
+    return True, {"boot_ready_s": boot_ready_s, "ui_ready_s": ui_ready_s,
+                  "home_ready_s": home_ready_s}
 
 
 # 快照加载失败时模拟器日志里的典型片段
