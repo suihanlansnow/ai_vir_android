@@ -27,6 +27,21 @@ PRESETS = {
         "gpu_mode": "host",
         "headless": True,
     },
+    # 2GB 档：进一步压低单台内存占用，用更小的数据分区换开数
+    "atd-2g": {
+        "profile": "compact",
+        "tag": "aosp_atd",
+        "api": 33,
+        "width": 720,
+        "height": 1600,
+        "density": 320,
+        "ram_mb": 2048,
+        "cores": 2,
+        "heap_mb": 256,
+        "data_gb": 3,
+        "gpu_mode": "host",
+        "headless": True,
+    },
 }
 
 

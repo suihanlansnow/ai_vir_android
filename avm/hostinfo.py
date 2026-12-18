@@ -11,7 +11,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
+# 默认缓存 1 小时，但批量 up / 加压测试时会传入短 TTL 或 0 禁用
 CACHE_TTL_SECONDS = 3600
+# AVD 克隆 / 创建过程中磁盘会先膨胀（稀疏分配→首次写入），
+# budget 按 data_gb 算的是稳态值，实际启动瞬间每台要多消耗 50% 写入
+DISK_WRITE_BLOAT = 0.50
 
 # 远程桌面 / 虚拟显示器上的 GPU 不能用于模拟器硬件渲染
 _VIRTUAL_GPU_HINTS = (
@@ -175,11 +179,17 @@ def probe(
     disk_path: Path | None = None,
     cache_file: Path | None = None,
     use_cache: bool = True,
+    cache_ttl: int | None = None,
 ) -> HostInfo:
-    if use_cache and cache_file and cache_file.is_file():
+    """探测宿主机硬件信息。
+
+    :param cache_ttl: 缓存有效期（秒）。传 0 禁用缓存（实时探测）；None 用默认 3600s。
+    """
+    ttl = CACHE_TTL_SECONDS if cache_ttl is None else cache_ttl
+    if use_cache and ttl > 0 and cache_file and cache_file.is_file():
         try:
             cached = HostInfo(**json.loads(cache_file.read_text(encoding="utf-8")))
-            if time.time() - cached.probed_at < CACHE_TTL_SECONDS:
+            if time.time() - cached.probed_at < ttl:
                 return cached
         except (OSError, TypeError, ValueError):
             pass
@@ -231,14 +241,53 @@ def disk_guard(path: Path, min_free_gb: float = 20.0, min_ratio: float = 0.15) -
     return True, ""
 
 
+def disk_guard_batch(
+    path: Path,
+    count: int,
+    data_gb: int,
+    min_free_gb: float = 20.0,
+    min_ratio: float = 0.15,
+) -> tuple[bool, str]:
+    """批量创建/启动前的磁盘水位检查：预留安全线 + 所有实例 data 分区 + 写入膨胀。
+
+    比 disk_guard 多做两件事：
+      1. 检查 free - count * data_gb * (1 + bloat) > min_free_gb，防止批量写入瞬间跌穿
+      2. bloat 取 DISK_WRITE_BLOAT（默认 50%），覆盖稀疏→膨胀的实际写入量
+    """
+    ok, detail = disk_guard(path, min_free_gb, min_ratio)
+    if not ok:
+        return False, detail
+    try:
+        usage = shutil.disk_usage(str(path))
+    except OSError as exc:
+        return False, f"磁盘检测失败: {exc}"
+    free_gb = usage.free / (1024**3)
+    needed_gb = count * data_gb * (1 + DISK_WRITE_BLOAT)
+    if free_gb - needed_gb < min_free_gb:
+        return False, (
+            f"磁盘批量预检查失败：当前 {free_gb:.1f} GB，"
+            f"启动 {count} 台需预留 {needed_gb:.1f} GB（{data_gb}GB×{count} + 50% 写入膨胀），"
+            f"剩 {free_gb - needed_gb:.1f} GB 低于安全线 {min_free_gb} GB"
+        )
+    return True, ""
+
+
 def budget(host: HostInfo, limits: dict, ram_mb: int, cores: int, data_gb: int,
-           vram_mb: int = 0) -> dict:
-    """按单实例规格推算本机可并行运行的实例数（含显存预算）。"""
+           vram_mb: int = 0, include_current: int = 0) -> dict:
+    """按单实例规格推算本机可并行运行的实例数（含显存预算）。
+
+    :param include_current: 当前已运行的实例数，会从磁盘预算里扣除其 data_gb，
+                            避免批量 up 时忽略了「已在占用的磁盘」。
+    """
     avail_ram = max(0, host.ram_total_mb - int(limits.get("reserve_ram_mb", 8192)))
     avail_cores = max(1, host.logical_cores - int(limits.get("reserve_cores", 2)))
+    reserve_disk_gb = float(limits.get("reserve_disk_gb", 20.0))
     by_ram = avail_ram // max(1, ram_mb)
     by_cpu = avail_cores // max(1, cores)
-    by_disk = int(host.disk_free_gb // max(1, data_gb))
+    # 磁盘预算要预留安全线 + 已运行实例 + 写入膨胀，防止批量 up 瞬间跌穿
+    bloat_factor = 1 + DISK_WRITE_BLOAT
+    net_disk_gb = max(0.0, host.disk_free_gb - reserve_disk_gb - include_current * data_gb)
+    by_disk = int(net_disk_gb // max(1, data_gb * bloat_factor))
     candidates = [by_ram, by_cpu, by_disk]
     avail_vram = max(0, host.vram_total_mb - int(limits.get("reserve_vram_mb", 1024)))
     by_vram = None
@@ -259,4 +308,6 @@ def budget(host: HostInfo, limits: dict, ram_mb: int, cores: int, data_gb: int,
         "by_disk": by_disk,
         "by_vram": by_vram,
         "max_instances": max(0, max_instances),
+        "_net_disk_gb": round(net_disk_gb, 1),
+        "_bloat_factor": bloat_factor,
     }

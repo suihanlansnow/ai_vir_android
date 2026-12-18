@@ -347,7 +347,7 @@ def cmd_clone(args: argparse.Namespace) -> int:
     target = _require_name(args.target)
     if instance.is_running(cfg, source):
         raise SystemExit(f"请先停止 {source} 再克隆")
-    avd.clone(cfg, source, target, fresh=args.fresh)
+    avd.clone(cfg, source, target, fresh=not args.copy_data)
     record = store.get(cfg, source) or {"hardware": {}, "api": cfg.data["api_level"]}
     clone_record = dict(record)
     clone_record.update(
@@ -364,8 +364,8 @@ def cmd_clone(args: argparse.Namespace) -> int:
     )
     clone_record.pop("booted_at", None)
     store.put(cfg, target, clone_record)
-    events.log(cfg, target, "clone", source=source, fresh=bool(args.fresh))
-    suffix = "（不复制数据分区，首启重建）" if args.fresh else ""
+    events.log(cfg, target, "clone", source=source, fresh=not args.copy_data)
+    suffix = "" if args.copy_data else "（不复制数据分区，首启重建）"
     print(f"已克隆 {source} -> {target}{suffix}")
     return 0
 
@@ -383,13 +383,34 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     failures: dict[str, str] = {}
     if spec:
-        host = _host(cfg)
+        # 批量 up 前禁用缓存、实时探测资源，phase1 的 probe 结果可能已经过时
+        host = _host(cfg, refresh=True)
         overrides = {k: spec[k] for k in
                      ("ram_mb", "cores", "width", "height", "density", "heap_mb", "data_gb", "gpu_mode")
                      if k in spec}
         hardware = profiles.resolve(spec["profile"], host, overrides)
-        plan = hostinfo.budget(host, cfg.limits, hardware["ram_mb"], hardware["cores"], hardware["data_gb"],
-                               vram_mb=profiles.estimate_vram_mb(hardware))
+        # 当前已有多少实例在占用磁盘，要从预算里扣掉
+        reconcile = instance.reconcile(cfg)
+        running_count = sum(1 for _, state in reconcile["instances"].items()
+                            if state.get("status") == "running")
+        plan = hostinfo.budget(
+            host, cfg.limits,
+            hardware["ram_mb"], hardware["cores"], hardware["data_gb"],
+            vram_mb=profiles.estimate_vram_mb(hardware),
+            include_current=running_count,
+        )
+        # 硬拒绝：磁盘批量预检查不通过直接返回 1，防止系统卡死
+        # （内存/CPU 超预算只警告，因为 OS 会 OOM kill 进程而不是整机卡死）
+        ok, detail = hostinfo.disk_guard_batch(
+            cfg.avd_home, args.count, hardware["data_gb"],
+            min_free_gb=float(cfg.limits.get("reserve_disk_gb", 20.0)),
+        )
+        if not ok:
+            print(f"错误: {detail}")
+            print(f"  当前磁盘 {host.disk_free_gb:.1f} GB，启动 {args.count} 台需要额外预留 "
+                  f"{args.count * hardware['data_gb'] * (1 + hostinfo.DISK_WRITE_BLOAT):.1f} GB 写入膨胀")
+            print(f"  预算: RAM {plan['by_ram']} 台 / CPU {plan['by_cpu']} 台 / 磁盘 {plan['by_disk']} 台")
+            return 1
         if args.count > plan["max_instances"]:
             print(f"警告: {args.count} 开超过本机预算 {plan['max_instances']} 开，可能出现内存或显存不足")
         missing = [name for name in names if not avd.exists(cfg, name)]
@@ -417,7 +438,14 @@ def cmd_up(args: argparse.Namespace) -> int:
         except BaseException as exc:
             failures[name] = str(exc).splitlines()[0] if str(exc) else "启动失败"
 
-    with ThreadPoolExecutor(max_workers=min(len(creatable), args.workers)) as pool:
+    # start 阶段并行度安全收紧：
+    #   emulator 启动期间每台要吃 cores 核 + 磁盘写入 data_gb 分区，
+    #   设 workers = min(用户指定, 总核数 / max(2, 单台核数), 8)
+    #   8 是磁盘 IO 安全上限——再多 qemu 同时膨胀 userdata 会把 IO queue 打爆
+    hw_cores = (hardware or {}).get("cores", 2) if spec else 2
+    safe_workers = min(args.workers, max(1, host.logical_cores // max(2, hw_cores)), 8)
+    print(f"启动并行度: {safe_workers}（用户 {args.workers}，CPU {host.logical_cores} 核 / 单台 {hw_cores} 核）")
+    with ThreadPoolExecutor(max_workers=min(len(creatable), safe_workers)) as pool:
         list(pool.map(_start, creatable))
 
     print(f"\n并行启动完成: 成功 {len(names) - len(failures)}/{len(names)}，"
@@ -1038,10 +1066,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("clone", help="从已有实例克隆一台新机")
+    p = sub.add_parser("clone", help="从已有实例克隆一台新机（默认跳过数据分区，首启重建）")
     p.add_argument("source")
     p.add_argument("target")
-    p.add_argument("--fresh", action="store_true", help="不复制数据分区，首启由引擎重建")
+    p.add_argument("--copy-data", action="store_true",
+                   help="完整复制源实例的数据分区，新实例启动后直接进入源实例状态（可能有数 GB 磁盘写入）")
     p.set_defaults(func=cmd_clone)
 
     p = sub.add_parser("snapshot", help="实例快照管理（需运行中）")

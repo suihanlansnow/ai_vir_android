@@ -76,12 +76,17 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual(plan["ram_budget_mb"], 57344)
         self.assertEqual(plan["by_ram"], 57344 // 3072)
         self.assertEqual(plan["by_cpu"], 14 // 2)
-        self.assertEqual(plan["by_disk"], 200 // 6)
+        # 磁盘预算扣除 20GB 安全线 + 50% 写入膨胀: (200-20) // (6*1.5) = 180 // 9 = 20
+        self.assertEqual(plan["by_disk"], 20)
         self.assertEqual(plan["by_vram"], (8192 - 1024) // 64)
         self.assertEqual(
             plan["max_instances"],
             min(plan["by_ram"], plan["by_cpu"], plan["by_disk"], plan["by_vram"]),
         )
+        # include_current 参数：已运行实例的 data_gb 要从磁盘预算里扣
+        plan2 = budget(host, {}, 3072, 2, 6, include_current=3)
+        # net = 200 - 20 - 3*6 = 162, by_disk = 162 // 9 = 18
+        self.assertEqual(plan2["by_disk"], 18)
 
     def test_hard_cap_and_no_gpu(self):
         host = HostInfo(logical_cores=32, ram_total_mb=131072, disk_free_gb=500)

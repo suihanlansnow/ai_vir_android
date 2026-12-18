@@ -161,7 +161,13 @@ def update_config_key(cfg: Config, name: str, updates: dict[str, str]) -> None:
     config_file.write_text("\n".join(result) + "\n", encoding="utf-8")
 
 
-def clone(cfg: Config, source: str, target: str, fresh: bool = False) -> Path:
+def clone(cfg: Config, source: str, target: str, fresh: bool = True) -> Path:
+    """从已有 AVD 克隆出一台新实例。
+
+    :param fresh: True 跳过 userdata-qemu.img 的复制，首启由 emulator 按
+                  disk.dataPartition.size 自动重建（推荐，避免数 GB 磁盘写入风暴）。
+                  False 完整复制数据分区，新实例启动后直接进入源实例状态。
+    """
     if not exists(cfg, source):
         raise FileNotFoundError(f"源 AVD {source} 不存在")
     if exists(cfg, target):
