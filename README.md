@@ -9,10 +9,10 @@
 - **镜像可选**：`aosp_atd`（自动化/多开首选，资源占用显著更低）与 `google_apis`（需要 GMS/Play 服务时使用）。
 - **多开编排**：`up` / `down` 按数量并行创建与启停；`batch` 把多条设备命令合并为单次 adb 调用。
 - **启动可靠性**：两段式就绪判定（`sys.boot_completed` → `window` 服务）；脏关机自动跳过快照加载；快照损坏/不兼容自动冷启动重试。
-- **状态一致性**：`state.json` 原子写入 + 跨进程字节区间锁；进程存活用「退出码 + 进程创建时间」双重校验，规避 PID 复用误判；四方对账（进程 / AVD 目录 / 端口 / 状态字段）。
-- **守护进程**：单实例常驻，串行化状态变更；读通道与写通道分离；写通道按命令优先级排队并可设置排队超时；周期巡检与可选自愈；启动时接管已在运行的实例。
-- **可观测**：`events.jsonl` 生命周期事件（含轮转）、原生采样的 `stats`（33 ms/次）、实例日志按 20 MB × 3 轮转。
-- **AI 自动化友好**：`tap` / `swipe` / `text` / `key` / `install` / `screenshot` / `shell` / `batch` 全部走统一 CLI。
+- **状态一致性**：`state.json` 原子写入 + 跨进程字节区间锁；进程存活用「退出码 + 进程创建时间」双重校验，规避 PID 复用误判；端口分配与启动 intent 写入也在跨进程锁内完成；四方对账（进程 / AVD 目录 / 端口 / 状态字段）。
+- **守护进程**：单实例常驻，串行化状态变更；读通道与写通道分离；写通道按命令优先级排队并可设置排队超时；巡检复用常驻 adb 会话、已就绪实例自动退避；启动时接管已在运行的实例；本地 token 认证。
+- **可观测**：`events.jsonl` 生命周期事件（含轮转）、原生采样的 `stats`（宿主 CPU/内存 + 实例 CPU/RSS + GPU 利用率与显存）、实例日志按 20 MB × 3 轮转，`logs -f` 可持续跟踪。
+- **AI 自动化友好**：`tap` / `swipe` / `text` / `key` / `install` / `screenshot` / `shell` / `batch` 全部走统一 CLI，且按命令懒导入模块（短命令不再加载采样/探测链）。
 
 ## 环境要求
 
@@ -35,9 +35,23 @@ python avm.py health                    # 探活（进程 / adb / 引导完成�
 多开：
 
 ```bash
-python avm.py up 6 --preset atd-min      # 自动创建并并行启动 avm01..avm06
+python avm.py up 6 --preset atd-min      # 并行创建并启动 avm01..avm06
 python avm.py health
 python avm.py down                       # 并行优雅停止全部运行中实例
+python avm.py delete avm01 avm02 -y      # 批量删除（运行中的先强停）
+```
+
+按目标开数反推规格（不再是固定的「总量 6%」）：
+
+```bash
+python avm.py plan --count 8             # 均分预算后每台 8 开可用的 RAM/核数
+```
+
+克隆与日志跟踪：
+
+```bash
+python avm.py clone avm02 avm10 --fresh  # 不复制数据分区，首启由引擎重建
+python avm.py logs avm10 -f              # 持续跟踪，Ctrl+C 退出
 ```
 
 开启守护进程（推荐长期使用时启用）：
@@ -55,9 +69,9 @@ python avm.py daemon stop
 | 分类 | 命令 |
 | --- | --- |
 | 环境 | `init` `host` `plan` `images` `image-install` `install` |
-| 实例 | `create` `delete` `list` `info` `clone` |
+| 实例 | `create` `delete`（支持多个）`list` `info` `clone --fresh` |
 | 生命周期 | `start` `stop` `restart` `up` `down` `wait` |
-| 观测 | `health` `events` `logs` `stats` `screenshot` |
+| 观测 | `health` `events` `logs [-f]` `stats` `screenshot` |
 | 快照 | `snapshot list/save/load/delete` |
 | 设备 | `adb` `shell` `batch` `tap` `swipe` `text` `key` |
 | 守护进程 | `daemon start/stop/status` |
@@ -88,15 +102,16 @@ CPU 绑核属于负优化（多开下启动时间 +41%、稳态 CPU +59%），�
 
 ```
 avm/
-  cli.py        # argparse 命令树、守护进程路由、批量编排
-  daemon.py     # 常驻进程：JSON RPC、单例锁、读/写通道、巡检与自愈
+  cli.py        # argparse 命令树、守护进程路由、批量编排（按命令懒导入）
+  daemon.py     # 常驻进程：JSON RPC、token 认证、单例锁、读/写通道、巡检与自愈
   instance.py   # 生命周期：端口编排、启动/停止、就绪判定、探活、对账
   store.py      # state.json 原子写入 + 跨进程锁
   locks.py      # Windows 字节区间文件锁
   avd.py        # 直接生成 AVD 目录与 config.ini、克隆、删除
   hostinfo.py   # 硬件探测与四维预算
   profiles.py   # 预设与规格解析、显存估算
-  metrics.py    # 原生进程采样（CPU/RSS）
+  metrics.py    # 原生进程采样（CPU/RSS）+ nvidia-smi GPU 采样
+  runtime.py    # 进程内共享标志与命令分类（路由判断不导入 daemon）
   events.py     # events.jsonl 事件流
   adb.py        # adb 封装、批量命令、常驻 shell 会话
   sdk.py        # SDK 路径与镜像安装
@@ -109,7 +124,7 @@ avm/
 
 ### 守护进程协议
 
-127.0.0.1 上的单行 JSON，端口由系统分配并写入 `.avm/avd/daemon.json`：
+127.0.0.1 上的单行 JSON，端口与随机 token 由系统/启动时生成并写入 `.avm/avd/daemon.json`：
 
 ```json
 {"op": "ping"}
@@ -118,15 +133,24 @@ avm/
 ```
 
 - 单例：`.avm/avd/daemon.lock` 在进程生命周期内持有，重复启动直接拒绝。
+- 本地认证：启动时生成 32 位随机 token 写入 `daemon.json`，客户端每次请求必须携带；缺失或错误直接返回 403 并记 `auth_reject` 事件，避免本机其他进程误操作。
 - 读通道：`health` / `list` / `info` / `events` / `stats` / `logs` / `plan` / `host` 不与长任务互斥。
 - 写通道：按优先级排队（`stop`/`delete`/`restart`/`snapshot`/`clone` 高于 `start`/`create`/`up`/`down`，自愈最低），排队默认 600 s 超时。
+- 巡检：复用每实例常驻的 adb shell 会话（不再每轮 spawn 一次 adb），已就绪实例退避到 `max(interval, 30)s`，未就绪仍按 interval 探查；结果一次性批量回写状态。
 - 自愈：巡检发现不可恢复实例时重启，重启前二次校验 pid 与状态，避免误杀人工刚重启的实例。
+
+## 测试
+
+```bash
+python -m unittest discover -s tests     # 纯逻辑单测：写通道优先级/超时、预算、规格推算、批量回写、快照失败识别
+```
 
 ## 目录结构
 
 ```
 avm.json            # 配置（sdk_root、预设默认值、资源预留）
 avm.py              # 入口
+tests/              # 纯逻辑单测（unittest）
 .avm/avd/           # AVD 文件、state.json、锁、日志（不入库）
 shots/              # 截图输出（不入库）
 ```

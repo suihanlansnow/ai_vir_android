@@ -14,6 +14,7 @@ from pathlib import Path
 from . import adb, avd, events, hostinfo, store
 from .config import Config
 from .errors import RuntimeFailure, UserError
+from .locks import FileLock
 from .profiles import pick_gpu_mode
 
 CREATE_NO_WINDOW = 0x08000000
@@ -199,9 +200,13 @@ def _adb_unready(name: str, first_boot: bool, detail: str) -> dict:
     return {"name": name, "state": "unreachable", "detail": detail}
 
 
-def probe(cfg: Config, name: str, session=None) -> dict:
-    """轻量探活：进程存活 + adb 可用 + 系统已引导（合并为单次 adb 调用）。"""
-    record = store.get(cfg, name)
+def probe(cfg: Config, name: str, session=None, record: dict | None = None) -> dict:
+    """轻量探活：进程存活 + adb 可用 + 系统已引导（合并为单次 adb 调用）。
+
+    record 可由调用方传入（如 daemon 巡检、health 命令），省掉一次 state.json 读盘。
+    """
+    if record is None:
+        record = store.get(cfg, name)
     if not record:
         return {"name": name, "state": "missing", "detail": "记录不存在"}
     if not _pid_alive(record.get("pid"), record.get("pid_create")):
@@ -227,32 +232,40 @@ def probe(cfg: Config, name: str, session=None) -> dict:
 
 
 def apply_health(cfg: Config, results: list[dict], threshold: int = 3) -> list[str]:
-    """把探活结果写回状态，返回状态发生变化的实例名。"""
+    """把探活结果写回状态，返回状态发生变化的实例名。
+
+    一次 load、内存内改完、单次 save：多开巡检时把 N 次全量读改写 + N 次锁降到 1 次。
+    """
+    state = store.load(cfg)
+    records = state["instances"]
     changed: list[str] = []
+    dirty = False
     for item in results:
-        record = store.get(cfg, item["name"])
+        record = records.get(item["name"])
         if not record:
             continue
         if item["state"] in ("dead", "unreachable"):
             fails = int(record.get("health_fail", 0)) + 1
             record["health_fail"] = fails
+            dirty = True
             if fails >= threshold and record.get("status") in ("running", "starting"):
                 record["status"] = "unhealthy"
                 events.log(cfg, item["name"], "unhealthy", detail=item["detail"], fails=fails)
                 changed.append(item["name"])
-            store.put(cfg, item["name"], record)
         elif item["state"] == "booting":
             # 引导过程属于正常阶段，不计入故障，避免刚启动就被判死
             if record.get("health_fail"):
                 record["health_fail"] = 0
-                store.put(cfg, item["name"], record)
+                dirty = True
         elif item["state"] == "ok" and (record.get("health_fail") or record.get("status") == "unhealthy"):
             record["health_fail"] = 0
+            dirty = True
             if record.get("status") == "unhealthy":
                 record["status"] = "running"
                 events.log(cfg, item["name"], "recovered")
                 changed.append(item["name"])
-            store.put(cfg, item["name"], record)
+    if dirty:
+        store.save(cfg, state)
     return changed
 
 
@@ -294,23 +307,27 @@ def start(
         hostinfo.is_remote_session(),
     ) if not gpu else gpu
 
-    with _PORT_LOCK:
-        console_port = record.get("console_port") or allocate_ports(cfg)
-        if not (_port_free(console_port) and _port_free(console_port + 1)):
-            console_port = allocate_ports(cfg)
-        record["console_port"] = console_port
-        record["adb_serial"] = f"emulator-{console_port}"
-        if pin:
-            record["pin_cores"] = _allocate_cores(cfg, int(hardware.get("cores", 2)))
-        record["status"] = "starting"
-        # 本次启动尚未完成引导：health 据此把 adb 未就绪视为“引导中”而非故障
-        record.pop("booted_at", None)
-        record["intent"] = {
-            "at": datetime.now().isoformat(timespec="seconds"),
-            "port": console_port,
-            "cores": record.get("pin_cores"),
-        }
-        store.put(cfg, name, record)
+    # 端口分配与「写 starting + intent」必须原子：跨进程文件锁避免两个终端抢到同一端口
+    try:
+        with _PORT_LOCK, FileLock(cfg.avd_home / "ports.lock", timeout=15):
+            console_port = record.get("console_port") or allocate_ports(cfg)
+            if not (_port_free(console_port) and _port_free(console_port + 1)):
+                console_port = allocate_ports(cfg)
+            record["console_port"] = console_port
+            record["adb_serial"] = f"emulator-{console_port}"
+            if pin:
+                record["pin_cores"] = _allocate_cores(cfg, int(hardware.get("cores", 2)))
+            record["status"] = "starting"
+            # 本次启动尚未完成引导：health 据此把 adb 未就绪视为“引导中”而非故障
+            record.pop("booted_at", None)
+            record["intent"] = {
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "port": console_port,
+                "cores": record.get("pin_cores"),
+            }
+            store.put(cfg, name, record)
+    except TimeoutError as exc:
+        raise RuntimeFailure(f"端口分配被其他进程占用: {exc}") from exc
 
     cmd = [
         str(cfg.emulator),
@@ -322,6 +339,8 @@ def start(
         gpu_mode,
         "-no-boot-anim",
         "-no-audio",
+        # 关闭模拟器自身的指标上报，多开时省掉一份常驻网络/统计开销
+        "-no-metrics",
         "-netdelay",
         "none",
         "-netspeed",

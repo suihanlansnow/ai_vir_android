@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import ctypes
 import shutil
+import subprocess
 import time
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
+
+CREATE_NO_WINDOW = 0x08000000
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _psapi = ctypes.WinDLL("psapi", use_last_error=True)
@@ -183,14 +186,44 @@ def _tree_pids(children: dict[int, list[int]], root: int) -> set[int]:
     return found
 
 
+def gpu_usage(timeout: float = 4.0) -> dict | None:
+    """用 nvidia-smi 读取 GPU 利用率与显存；不可用时返回 None（带超时，不拖慢采样）。"""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    util = used = total = 0
+    cards = 0
+    for line in proc.stdout.decode("utf-8", errors="ignore").splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3 or not all(part.isdigit() for part in parts[:3]):
+            continue
+        util += int(parts[0])
+        total += int(parts[1])
+        used += int(parts[2])
+        cards += 1
+    if not cards:
+        return None
+    return {"util_percent": round(util / cards, 1), "mem_used_mb": used, "mem_total_mb": total}
+
+
 class Sampler:
     """按间隔采样宿主机与指定实例进程树的指标。"""
 
-    def __init__(self, roots: dict[str, int], disk_path: Path):
+    def __init__(self, roots: dict[str, int], disk_path: Path, gpu: bool = True):
         self.roots = {k: v for k, v in roots.items() if v}
         self.disk_path = Path(disk_path)
         self._prev: dict | None = None
         self._cpu_hist: deque[float] = deque(maxlen=5)
+        self._gpu_enabled = gpu
 
     def sample(self) -> dict:
         entries = snapshot_entries()
@@ -237,6 +270,12 @@ class Sampler:
         if host_cpu is not None:
             self._cpu_hist.append(host_cpu)
         smooth = round(sum(self._cpu_hist) / len(self._cpu_hist), 1) if self._cpu_hist else None
+        gpu = None
+        if self._gpu_enabled:
+            gpu = gpu_usage()
+            if gpu is None:
+                # 没有 nvidia-smi / 非 N 卡：本次采样后不再尝试
+                self._gpu_enabled = False
         self._prev = {"idle": idle, "total": total, "ts": now, "instances": current}
         return {
             "ts": now,
@@ -245,5 +284,6 @@ class Sampler:
             "mem_total_mb": mem_total,
             "mem_avail_mb": mem_avail,
             "disk_free_gb": disk_free,
+            "gpu": gpu,
             "instances": instances,
         }

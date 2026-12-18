@@ -1,0 +1,172 @@
+"""冒烟测试：只覆盖不依赖模拟器与 adb 的核心逻辑。
+
+运行：python -m unittest discover -s tests
+"""
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from avm import instance, profiles, store
+from avm.config import Config
+from avm.daemon import PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, WriteLane
+from avm.hostinfo import HostInfo, budget
+
+
+def _cfg(root: str) -> Config:
+    return Config({}, Path(root))
+
+
+class WriteLaneTest(unittest.TestCase):
+    def test_priority_order(self):
+        lane = WriteLane()
+        order: list[str] = []
+        lane.acquire(PRIORITY_NORMAL, 5, "holder")
+        workers = []
+        for label, priority in (("low", PRIORITY_LOW), ("high", PRIORITY_HIGH), ("normal", PRIORITY_NORMAL)):
+            def worker(label=label, priority=priority) -> None:
+                lane.acquire(priority, 5, label)
+                order.append(label)
+                lane.release()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            workers.append(thread)
+            time.sleep(0.05)  # 入队顺序与优先级故意不一致
+        lane.release()
+        for thread in workers:
+            thread.join(5)
+        self.assertEqual(order, ["high", "normal", "low"])
+
+    def test_wait_timeout(self):
+        lane = WriteLane()
+        lane.acquire(PRIORITY_NORMAL, 5, "holder")
+        errors: list[BaseException] = []
+
+        def waiter() -> None:
+            try:
+                lane.acquire(PRIORITY_LOW, 0.2, "waiter")
+                lane.release()
+            except BaseException as exc:  # 记录超时后由主线程断言
+                errors.append(exc)
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        thread.join(5)
+        lane.release()
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TimeoutError)
+        self.assertFalse(lane.snapshot()["busy"])
+
+    def test_reentrant(self):
+        lane = WriteLane()
+        with lane.hold(PRIORITY_NORMAL, 5, "outer"):
+            with lane.hold(PRIORITY_LOW, 5, "inner"):
+                self.assertTrue(lane.snapshot()["busy"])
+        self.assertFalse(lane.snapshot()["busy"])
+
+
+class BudgetTest(unittest.TestCase):
+    def test_four_dims(self):
+        host = HostInfo(logical_cores=16, ram_total_mb=65536, disk_free_gb=200, vram_total_mb=8192)
+        plan = budget(host, {"reserve_ram_mb": 8192, "reserve_cores": 2}, 3072, 2, 6, vram_mb=64)
+        self.assertEqual(plan["ram_budget_mb"], 57344)
+        self.assertEqual(plan["by_ram"], 57344 // 3072)
+        self.assertEqual(plan["by_cpu"], 14 // 2)
+        self.assertEqual(plan["by_disk"], 200 // 6)
+        self.assertEqual(plan["by_vram"], (8192 - 1024) // 64)
+        self.assertEqual(
+            plan["max_instances"],
+            min(plan["by_ram"], plan["by_cpu"], plan["by_disk"], plan["by_vram"]),
+        )
+
+    def test_hard_cap_and_no_gpu(self):
+        host = HostInfo(logical_cores=32, ram_total_mb=131072, disk_free_gb=500)
+        plan = budget(host, {"reserve_ram_mb": 0, "reserve_cores": 0, "max_instances": 3},
+                      2048, 2, 4)
+        self.assertEqual(plan["max_instances"], 3)
+        self.assertIsNone(plan["by_vram"])
+
+
+class ProfilesTest(unittest.TestCase):
+    def test_estimate_vram(self):
+        self.assertEqual(
+            profiles.estimate_vram_mb({"gpu_mode": "swiftshader_indirect", "width": 720, "height": 1600}), 0
+        )
+        pixels = 1080 * 2340
+        self.assertEqual(
+            profiles.estimate_vram_mb({"gpu_mode": "host", "width": 1080, "height": 2340}),
+            max(48, round(pixels / 1_000_000 * 64)),
+        )
+
+    def test_resolve_overrides_win(self):
+        host = HostInfo(logical_cores=16, ram_total_mb=32768, disk_free_gb=100)
+        spec = profiles.resolve("compact", host, {"ram_mb": 2048, "cores": 2})
+        self.assertEqual(spec["ram_mb"], 2048)
+        self.assertEqual(spec["cores"], 2)
+        self.assertEqual(spec["width"], profiles.PROFILES["compact"]["width"])
+        for key in ("ram_mb", "cores", "width", "height", "density", "heap_mb", "data_gb"):
+            self.assertIsInstance(spec[key], int)
+
+    def test_resolve_for_count(self):
+        host = HostInfo(logical_cores=16, ram_total_mb=65536, disk_free_gb=200)
+        spec = profiles.resolve_for_count(
+            "compact", host, {"reserve_ram_mb": 8192, "reserve_cores": 2}, 8
+        )
+        self.assertEqual(spec["ram_mb"], 7168)  # (65536-8192)/8 按 512 对齐
+        self.assertEqual(spec["cores"], 1)      # (16-2)//8 至少 1 核
+        with self.assertRaises(ValueError):
+            profiles.resolve_for_count("compact", host, {}, 0)
+
+    def test_unknown_profile(self):
+        with self.assertRaises(ValueError):
+            profiles.resolve("no-such-profile", HostInfo())
+
+
+class HealthTest(unittest.TestCase):
+    def test_apply_health_batch_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            store.put(cfg, "a", {"status": "running", "health_fail": 0})
+            store.put(cfg, "b", {"status": "running", "health_fail": 2})
+            changed = instance.apply_health(cfg, [
+                {"name": "a", "state": "unreachable", "detail": "adb 超时"},
+                {"name": "b", "state": "unreachable", "detail": "adb 超时"},
+            ], threshold=3)
+            records = store.load(cfg)["instances"]
+            self.assertEqual(records["a"]["health_fail"], 1)
+            self.assertEqual(records["b"]["health_fail"], 3)
+            self.assertEqual(records["b"]["status"], "unhealthy")
+            self.assertEqual(changed, ["b"])
+
+            # 引导中不计故障
+            instance.apply_health(cfg, [{"name": "a", "state": "booting", "detail": ""}])
+            self.assertEqual(store.load(cfg)["instances"]["a"]["health_fail"], 0)
+
+            # 恢复后回到 running
+            changed = instance.apply_health(cfg, [{"name": "b", "state": "ok", "detail": ""}])
+            record = store.load(cfg)["instances"]["b"]
+            self.assertEqual((record["status"], record["health_fail"]), ("running", 0))
+            self.assertEqual(changed, ["b"])
+
+    def test_probe_reuses_given_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            # state.json 里没有这条记录：若实现回落到 store.get 会得到 missing
+            result = instance.probe(cfg, "ghost", None, {"console_port": 5599, "pid": None})
+            self.assertEqual(result["state"], "dead")
+
+
+class SnapshotFailureTest(unittest.TestCase):
+    def test_snapshot_failure(self):
+        self.assertTrue(instance._snapshot_failure(
+            "Failed to load snapshot 'default_boot': snapshot is not compatible"))
+        self.assertFalse(instance._snapshot_failure("boot completed, no snapshot issue"))
+        self.assertFalse(instance._snapshot_failure("incompatible skin"))
+
+
+if __name__ == "__main__":
+    unittest.main()

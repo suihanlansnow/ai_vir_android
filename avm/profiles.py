@@ -51,29 +51,15 @@ def _round_to(value: float, step: int) -> int:
     return max(step, int(round(value / step)) * step)
 
 
-def resolve(profile: str, host: HostInfo, overrides: dict | None = None) -> dict:
-    """未显式指定的硬件参数按宿主资源自动推算。"""
-    overrides = {k: v for k, v in (overrides or {}).items() if v}
-    base = PROFILES.get(profile)
-    if base is None:
-        raise ValueError(f"未知设备画像 {profile}，可选: {', '.join(PROFILES)}")
-
-    # 内存约为宿主总量的 6%，限制在 2-6 GB，按 512 MB 对齐
-    auto_ram = min(max(_round_to(host.ram_total_mb * 0.06, 512), 2048), 6144)
-    # CPU 核心数取逻辑核心的 1/12（多开更均衡），限制在 2-6
-    auto_cores = min(max(host.logical_cores // 12, 2), 6)
-
-    data_gb = base["data_gb"]
-    if 0 < host.disk_free_gb < 40:
-        data_gb = min(data_gb, 4)
-
+def _assemble(profile: str, base: dict, overrides: dict, ram_mb: int, cores: int,
+              data_gb: int) -> dict:
     hardware = {
         "profile": profile,
         "width": overrides.get("width", base["width"]),
         "height": overrides.get("height", base["height"]),
         "density": overrides.get("density", base["density"]),
-        "ram_mb": overrides.get("ram_mb", auto_ram),
-        "cores": overrides.get("cores", auto_cores),
+        "ram_mb": overrides.get("ram_mb", ram_mb),
+        "cores": overrides.get("cores", cores),
         "heap_mb": overrides.get("heap_mb", base["heap_mb"]),
         "data_gb": overrides.get("data_gb", data_gb),
         "gpu_mode": overrides.get("gpu_mode", "auto"),
@@ -81,6 +67,48 @@ def resolve(profile: str, host: HostInfo, overrides: dict | None = None) -> dict
     for key in ("ram_mb", "cores", "width", "height", "density", "heap_mb", "data_gb"):
         hardware[key] = int(hardware[key])
     return hardware
+
+
+def _base_profile(profile: str) -> dict:
+    base = PROFILES.get(profile)
+    if base is None:
+        raise ValueError(f"未知设备画像 {profile}，可选: {', '.join(PROFILES)}")
+    return base
+
+
+def _data_gb_for(base: dict, host: HostInfo) -> int:
+    data_gb = base["data_gb"]
+    if 0 < host.disk_free_gb < 40:
+        data_gb = min(data_gb, 4)
+    return data_gb
+
+
+def resolve(profile: str, host: HostInfo, overrides: dict | None = None) -> dict:
+    """未显式指定的硬件参数按宿主资源自动推算。"""
+    overrides = {k: v for k, v in (overrides or {}).items() if v}
+    base = _base_profile(profile)
+
+    # 内存约为宿主总量的 6%，限制在 2-6 GB，按 512 MB 对齐
+    auto_ram = min(max(_round_to(host.ram_total_mb * 0.06, 512), 2048), 6144)
+    # CPU 核心数取逻辑核心的 1/12（多开更均衡），限制在 2-6
+    auto_cores = min(max(host.logical_cores // 12, 2), 6)
+    return _assemble(profile, base, overrides, auto_ram, auto_cores,
+                     _data_gb_for(base, host))
+
+
+def resolve_for_count(profile: str, host: HostInfo, limits: dict, count: int,
+                      overrides: dict | None = None) -> dict:
+    """按目标开数反推单实例规格：把可用预算均分，而不是套用固定百分比。"""
+    if count < 1:
+        raise ValueError("--count 必须 ≥ 1")
+    overrides = {k: v for k, v in (overrides or {}).items() if v}
+    base = _base_profile(profile)
+    avail_ram = max(0, host.ram_total_mb - int(limits.get("reserve_ram_mb", 8192)))
+    avail_cores = max(1, host.logical_cores - int(limits.get("reserve_cores", 2)))
+    # 均分后按 512 MB 对齐，并收敛到 1.5-8 GB；核数至少 1，最多 8
+    ram_mb = min(max(_round_to(avail_ram / count, 512), 1536), 8192)
+    cores = min(max(avail_cores // count, 1), 8)
+    return _assemble(profile, base, overrides, ram_mb, cores, _data_gb_for(base, host))
 
 
 def pick_gpu_mode(hardware: dict, has_gpu: bool, remote: bool = False) -> str:

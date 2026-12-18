@@ -1,4 +1,8 @@
-"""avm 命令行入口实现。"""
+"""avm 命令行入口实现。
+
+模块按命令懒导入：`tap` / `swipe` / `shell` / `adb` / `batch` / `logs` 这类高频短命令
+不再连带加载 metrics（ctypes 原生采样）与 hostinfo（硬件探测）等重模块。
+"""
 from __future__ import annotations
 
 import argparse
@@ -10,9 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import adb, avd, daemon, events, hostinfo, instance, metrics, profiles, runtime, sdk, store
 from .config import Config, load_config
-from .errors import AvmError, EnvError, RuntimeFailure, UserError
+from .errors import AvmError, EnvError, RuntimeFailure
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
 
@@ -31,7 +34,9 @@ def _require_name(name: str) -> str:
     return name
 
 
-def _host(cfg: Config, refresh: bool = False) -> hostinfo.HostInfo:
+def _host(cfg: Config, refresh: bool = False):
+    from . import hostinfo
+
     return hostinfo.probe(
         cfg.emulator, cfg.avd_home, cfg.avd_home / "host.json", use_cache=not refresh
     )
@@ -61,6 +66,8 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_host(args: argparse.Namespace) -> int:
+    from . import hostinfo, profiles
+
     cfg = load_config()
     host = _host(cfg, refresh=getattr(args, "refresh", False))
     spec = profiles.resolve(cfg.defaults["profile"], host)
@@ -94,6 +101,8 @@ def cmd_host(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
+    from . import hostinfo, profiles
+
     cfg = load_config()
     host = _host(cfg)
     overrides = {
@@ -105,18 +114,26 @@ def cmd_plan(args: argparse.Namespace) -> int:
         "data_gb": args.disk,
         "gpu_mode": args.gpu,
     }
+    profile = args.profile or cfg.defaults["profile"]
     try:
-        spec = profiles.resolve(args.profile or cfg.defaults["profile"], host, overrides)
+        if args.count:
+            # 按目标开数均分资源，比「宿主总量 6%」的启发式更贴近实际多开场景
+            spec = profiles.resolve_for_count(profile, host, cfg.limits, args.count, overrides)
+        else:
+            spec = profiles.resolve(profile, host, overrides)
     except ValueError as exc:
         raise SystemExit(str(exc))
+    vram_mb = profiles.estimate_vram_mb(spec)
     plan = hostinfo.budget(host, cfg.limits, spec["ram_mb"], spec["cores"], spec["data_gb"],
-                           vram_mb=profiles.estimate_vram_mb(spec))
-    print(json.dumps({"hardware": spec, "vram_mb": profiles.estimate_vram_mb(spec),
+                           vram_mb=vram_mb)
+    print(json.dumps({"hardware": spec, "vram_mb": vram_mb, "target_count": args.count,
                       "budget": plan}, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_create(args: argparse.Namespace) -> int:
+    from . import avd, events, hostinfo, instance, profiles, store
+
     cfg = load_config()
     name = _require_name(args.name)
     if avd.exists(cfg, name):
@@ -191,6 +208,8 @@ def cmd_create(args: argparse.Namespace) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     instance.start(
         cfg,
@@ -208,12 +227,16 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     instance.stop(cfg, _require_name(args.name), force=args.force)
     return 0
 
 
 def cmd_restart(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     name = _require_name(args.name)
     if instance.is_running(cfg, name):
@@ -224,28 +247,44 @@ def cmd_restart(args: argparse.Namespace) -> int:
 
 
 def cmd_delete(args: argparse.Namespace) -> int:
+    from . import avd, instance, store
+
     cfg = load_config()
-    name = _require_name(args.name)
-    record = store.get(cfg, name)
-    if record is None and not avd.exists(cfg, name):
-        raise SystemExit(f"实例 {name} 不存在")
-    if instance.is_running(cfg, name):
-        instance.stop(cfg, name, force=True)
+    targets: list[str] = []
+    for name in [_require_name(item) for item in args.names]:
+        record = store.get(cfg, name)
+        if record is None and not avd.exists(cfg, name):
+            print(f"实例 {name} 不存在，跳过")
+            continue
+        targets.append(name)
+    if not targets:
+        raise SystemExit("没有可删除的实例")
+
+    running = [name for name in targets if instance.is_running(cfg, name)]
     if not args.yes:
+        scope = f"{len(targets)} 个实例（{', '.join(targets)}）"
+        if running:
+            scope += f"，其中运行中的 {', '.join(running)} 会先被强制停止"
         try:
-            answer = input(f"确认删除实例 {name} 及其全部数据? [y/N] ").strip().lower()
+            answer = input(f"确认删除 {scope} 及其全部数据? [y/N] ").strip().lower()
         except EOFError:
             answer = ""
         if answer not in ("y", "yes"):
             print("已取消")
             return 1
-    avd.delete(cfg, name)
-    store.remove(cfg, name)
-    print(f"已删除 {name}")
+
+    for name in running:
+        instance.stop(cfg, name, force=True)
+    for name in targets:
+        avd.delete(cfg, name)
+        store.remove(cfg, name)
+        print(f"已删除 {name}")
     return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     state = instance.reconcile(cfg)
     rows = []
@@ -276,6 +315,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_info(args: argparse.Namespace) -> int:
+    from . import avd, instance
+
     cfg = load_config()
     name = _require_name(args.name)
     record = instance.record_for(cfg, name)
@@ -299,12 +340,14 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_clone(args: argparse.Namespace) -> int:
+    from . import avd, events, instance, store
+
     cfg = load_config()
     source = _require_name(args.source)
     target = _require_name(args.target)
     if instance.is_running(cfg, source):
         raise SystemExit(f"请先停止 {source} 再克隆")
-    avd.clone(cfg, source, target)
+    avd.clone(cfg, source, target, fresh=args.fresh)
     record = store.get(cfg, source) or {"hardware": {}, "api": cfg.data["api_level"]}
     clone_record = dict(record)
     clone_record.update(
@@ -319,12 +362,17 @@ def cmd_clone(args: argparse.Namespace) -> int:
             "log": str(instance.log_path(cfg, target)),
         }
     )
+    clone_record.pop("booted_at", None)
     store.put(cfg, target, clone_record)
-    print(f"已克隆 {source} -> {target}")
+    events.log(cfg, target, "clone", source=source, fresh=bool(args.fresh))
+    suffix = "（不复制数据分区，首启重建）" if args.fresh else ""
+    print(f"已克隆 {source} -> {target}{suffix}")
     return 0
 
 
 def cmd_up(args: argparse.Namespace) -> int:
+    from . import avd, hostinfo, instance, profiles
+
     cfg = load_config()
     try:
         spec = profiles.preset(args.preset) if args.preset else None
@@ -333,6 +381,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     prefix = args.prefix or "avm"
     names = [f"{prefix}{i:02d}" for i in range(1, args.count + 1)]
 
+    failures: dict[str, str] = {}
     if spec:
         host = _host(cfg)
         overrides = {k: spec[k] for k in
@@ -343,26 +392,33 @@ def cmd_up(args: argparse.Namespace) -> int:
                                vram_mb=profiles.estimate_vram_mb(hardware))
         if args.count > plan["max_instances"]:
             print(f"警告: {args.count} 开超过本机预算 {plan['max_instances']} 开，可能出现内存或显存不足")
-        for name in names:
-            if avd.exists(cfg, name):
-                continue
-            cmd_create(argparse.Namespace(
-                name=name, preset=args.preset, profile=None, ram=None, cores=None,
-                width=None, height=None, density=None, disk=None, gpu=None,
-                api=None, tag=None, abi=None, headless=None,
-            ))
+        missing = [name for name in names if not avd.exists(cfg, name)]
+        if missing:
+            def _create(name: str) -> None:
+                try:
+                    cmd_create(argparse.Namespace(
+                        name=name, preset=args.preset, profile=None, ram=None, cores=None,
+                        width=None, height=None, density=None, disk=None, gpu=None,
+                        api=None, tag=None, abi=None, headless=None,
+                    ))
+                except BaseException as exc:  # SystemExit 也要收敛成单实例失败
+                    failures[name] = str(exc).splitlines()[0] if str(exc) else "创建失败"
 
-    failures: dict[str, str] = {}
+            # 创建阶段并行：每台只写自己的 AVD 目录，state 写入本身有文件锁
+            with ThreadPoolExecutor(max_workers=min(len(missing), args.workers)) as pool:
+                list(pool.map(_create, missing))
+
+    creatable = [name for name in names if name not in failures]
     started_at = time.time()
 
     def _start(name: str) -> None:
         try:
             instance.start(cfg, name, wait=True, timeout=args.timeout, pin=args.pin)
-        except SystemExit as exc:
-            failures[name] = str(exc).splitlines()[0]
+        except BaseException as exc:
+            failures[name] = str(exc).splitlines()[0] if str(exc) else "启动失败"
 
-    with ThreadPoolExecutor(max_workers=min(len(names), args.workers)) as pool:
-        list(pool.map(_start, names))
+    with ThreadPoolExecutor(max_workers=min(len(creatable), args.workers)) as pool:
+        list(pool.map(_start, creatable))
 
     print(f"\n并行启动完成: 成功 {len(names) - len(failures)}/{len(names)}，"
           f"耗时 {time.time() - started_at:.1f}s", flush=True)
@@ -372,6 +428,8 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 
 def cmd_down(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     if args.names:
         names = [_require_name(name) for name in args.names]
@@ -389,8 +447,8 @@ def cmd_down(args: argparse.Namespace) -> int:
     def _stop(name: str) -> None:
         try:
             instance.stop(cfg, name, force=args.force)
-        except SystemExit as exc:
-            failures[name] = str(exc).splitlines()[0]
+        except BaseException as exc:
+            failures[name] = str(exc).splitlines()[0] if str(exc) else "停止失败"
 
     with ThreadPoolExecutor(max_workers=min(len(names), args.workers)) as pool:
         list(pool.map(_stop, names))
@@ -403,6 +461,8 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 
 def cmd_batch(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     if not args.cmd:
@@ -414,6 +474,8 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
+    from . import adb, instance
+
     cfg = load_config()
     name = _require_name(args.name)
     record = instance.record_for(cfg, name)
@@ -432,15 +494,64 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
     return 0 if proc.returncode == 0 else 1
 
 
+def _follow_log(path: Path, lines: int) -> int:
+    """轮询日志增长输出增量；文件被清空/轮转重建时自动重新跟进。"""
+    handle = None
+    while handle is None:
+        try:
+            handle = path.open("r", encoding="utf-8", errors="replace")
+        except OSError:
+            time.sleep(0.3)
+    try:
+        if lines > 0:
+            for line in handle.read().splitlines()[-lines:]:
+                print(line)
+        else:
+            handle.seek(0, 2)
+        print(f"--- 跟踪 {path}（Ctrl+C 退出）---", flush=True)
+        position = handle.tell()
+        idle = 0
+        while True:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size < position:
+                # 日志轮转或截断：旧句柄已失效，重新打开并从头部读
+                handle.close()
+                handle = path.open("r", encoding="utf-8", errors="replace")
+                position = 0
+            chunk = handle.read()
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                idle = 0
+            else:
+                idle += 1
+            position = handle.tell()
+            time.sleep(0.2 if chunk and idle < 5 else 0.5)
+    except KeyboardInterrupt:
+        print()
+        return 0
+    finally:
+        handle.close()
+
+
 def cmd_logs(args: argparse.Namespace) -> int:
+    from . import instance
+
     cfg = load_config()
     name = _require_name(args.name)
     instance.record_for(cfg, name)
-    print(instance.tail_log(cfg, name, args.lines))
-    return 0
+    if not getattr(args, "follow", False):
+        print(instance.tail_log(cfg, name, args.lines))
+        return 0
+    return _follow_log(instance.log_path(cfg, name), args.lines)
 
 
 def _device(cfg: Config, name: str) -> dict:
+    from . import instance
+
     record = instance.record_for(cfg, name)
     if not instance.is_running(cfg, name):
         raise SystemExit(f"实例 {name} 未运行")
@@ -448,6 +559,8 @@ def _device(cfg: Config, name: str) -> dict:
 
 
 def cmd_adb(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     name = _require_name(args.name)
     record = _device(cfg, name)
@@ -461,6 +574,8 @@ def cmd_adb(args: argparse.Namespace) -> int:
 
 
 def cmd_shell(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     name = _require_name(args.name)
     record = _device(cfg, name)
@@ -473,6 +588,8 @@ def cmd_shell(args: argparse.Namespace) -> int:
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
+    from . import daemon
+
     cfg = load_config()
     running = daemon.is_running(cfg)
     if args.action == "status":
@@ -516,9 +633,12 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
 
 def cmd_health(args: argparse.Namespace) -> int:
+    from . import adb, events, instance, store
+
     cfg = load_config()
     state = instance.reconcile(cfg)
-    names = args.names or [name for name, record in sorted(state["instances"].items())
+    records = state["instances"]
+    names = args.names or [name for name, record in sorted(records.items())
                            if record.get("status") in ("running", "unhealthy")]
     if not names:
         print("没有运行中的实例")
@@ -527,7 +647,7 @@ def cmd_health(args: argparse.Namespace) -> int:
     sessions: dict[str, adb.ShellSession] = {}
     if args.sessions:
         for name in names:
-            record = store.get(cfg, name)
+            record = records.get(name)
             if record and instance.is_running(cfg, name):
                 try:
                     sessions[name] = adb.ShellSession(cfg, adb.serial(record))
@@ -538,7 +658,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         while True:
             def probe_one(name: str) -> dict:
                 session = sessions.get(name)
-                result = instance.probe(cfg, name, session)
+                # 复用对账得到的记录，避免每个实例再读一次 state.json
+                result = instance.probe(cfg, name, session, records.get(name))
                 if session is not None and result["state"] == "unreachable":
                     session.close()
                     sessions.pop(name, None)
@@ -582,6 +703,8 @@ def cmd_health(args: argparse.Namespace) -> int:
 
 
 def cmd_events(args: argparse.Namespace) -> int:
+    from . import events
+
     cfg = load_config()
     rows = events.tail(cfg, args.tail)
     if not rows:
@@ -593,6 +716,8 @@ def cmd_events(args: argparse.Namespace) -> int:
 
 
 def cmd_screenshot(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     name = _require_name(args.name)
     record = _device(cfg, name)
@@ -605,6 +730,8 @@ def cmd_screenshot(args: argparse.Namespace) -> int:
 
 
 def cmd_tap(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     adb.tap(cfg, record, args.x, args.y)
@@ -613,6 +740,8 @@ def cmd_tap(args: argparse.Namespace) -> int:
 
 
 def cmd_swipe(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     adb.swipe(cfg, record, args.x1, args.y1, args.x2, args.y2, args.duration)
@@ -621,6 +750,8 @@ def cmd_swipe(args: argparse.Namespace) -> int:
 
 
 def cmd_text(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     adb.input_text(cfg, record, args.content)
@@ -629,6 +760,8 @@ def cmd_text(args: argparse.Namespace) -> int:
 
 
 def cmd_key(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     adb.keyevent(cfg, record, args.key)
@@ -637,6 +770,8 @@ def cmd_key(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    from . import adb
+
     cfg = load_config()
     record = _device(cfg, _require_name(args.name))
     apk = Path(args.apk)
@@ -647,6 +782,8 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_images(args: argparse.Namespace) -> int:
+    from . import avd
+
     cfg = load_config()
     images = avd.list_images(cfg)
     if args.json:
@@ -663,6 +800,8 @@ def cmd_images(args: argparse.Namespace) -> int:
 
 
 def cmd_image_install(args: argparse.Namespace) -> int:
+    from . import sdk
+
     cfg = load_config()
     api = args.api or int(cfg.data["api_level"])
     tag = args.tag or str(cfg.data["image_tag"])
@@ -676,6 +815,8 @@ def cmd_image_install(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    from . import instance, metrics
+
     cfg = load_config()
     state = instance.reconcile(cfg)
     names = args.names or [
@@ -711,6 +852,10 @@ def cmd_stats(args: argparse.Namespace) -> int:
                 f"CPU {snapshot['host_cpu_percent']:5.1f}%",
                 f"MEM {mem_used_gb:5.1f}/{(snapshot['mem_total_mb'] / 1024):.1f}GB",
             ]
+            gpu = snapshot.get("gpu")
+            if gpu and gpu.get("util_percent") is not None:
+                parts.append(f"GPU {gpu['util_percent']:5.1f}% "
+                             f"{gpu.get('mem_used_mb', 0)}/{gpu.get('mem_total_mb', 0)}MB")
             for name, item in snapshot["instances"].items():
                 parts.append(
                     f"{name}: {item['core_percent']:5.1f}%核 {item['rss_mb'] / 1024:.2f}GB"
@@ -739,6 +884,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
         "mem_avail_gb": round(samples[-1]["mem_avail_mb"] / 1024, 1),
         "per_instance": {},
     }
+    gpu_utils = [s["gpu"]["util_percent"] for s in samples
+                 if s.get("gpu") and s["gpu"].get("util_percent") is not None]
+    if gpu_utils:
+        last_gpu = samples[-1]["gpu"]
+        summary["gpu_util_avg_percent"] = round(sum(gpu_utils) / len(gpu_utils), 1)
+        summary["gpu_util_peak_percent"] = max(gpu_utils)
+        summary["gpu_mem_used_mb"] = last_gpu.get("mem_used_mb")
+        summary["gpu_mem_total_mb"] = last_gpu.get("mem_total_mb")
     for name in roots:
         core_values = [s["instances"][name]["core_percent"] for s in samples]
         rss_values = [s["instances"][name]["rss_mb"] for s in samples]
@@ -755,12 +908,20 @@ def cmd_stats(args: argparse.Namespace) -> int:
     print(f"采样 {summary['samples']} 次 / {summary['duration_s']}s，实例 {summary['instances']} 台")
     print(f"宿主 CPU: 均值 {summary['host_cpu_avg_percent']}% 峰值 {summary['host_cpu_peak_percent']}%")
     print(f"内存: 已用 {summary['mem_used_gb']} GB，剩余 {summary['mem_avail_gb']} GB")
+    if summary.get("gpu_util_avg_percent") is not None:
+        print(f"GPU: 利用率均值 {summary['gpu_util_avg_percent']}% "
+              f"峰值 {summary['gpu_util_peak_percent']}%，显存 {summary['gpu_mem_used_mb']} MB "
+              f"/ {summary['gpu_mem_total_mb']} MB")
+    else:
+        print("GPU: 未检测到 nvidia-smi，跳过 GPU 采样")
     for name, item in summary["per_instance"].items():
         print(f"  {name}: 平均 {item['core_percent_avg']}% 单核 / 常驻 {item['rss_mb_avg']:.0f} MB")
     return 0
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
+    from . import adb, instance
+
     cfg = load_config()
     name = _require_name(args.name)
     record = instance.record_for(cfg, name)
@@ -774,6 +935,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .profiles import PRESETS, PROFILES
+
     parser = argparse.ArgumentParser(
         prog="avm",
         description="Android 虚拟机管理器：硬件自配置 + 多开编排",
@@ -789,7 +952,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_host)
 
     p = sub.add_parser("plan", help="预览实例硬件参数（不创建）")
-    p.add_argument("--profile", help="设备画像: " + ", ".join(profiles.PROFILES))
+    p.add_argument("--profile", help="设备画像: " + ", ".join(PROFILES))
+    p.add_argument("--count", type=int, help="按目标开数反推单实例 RAM/核数")
     p.add_argument("--ram", type=int, help="内存 MB")
     p.add_argument("--cores", type=int, help="CPU 核心数")
     p.add_argument("--width", type=int)
@@ -801,8 +965,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("create", help="创建实例（硬件自动配置）")
     p.add_argument("name")
-    p.add_argument("--preset", help="预设组合: " + ", ".join(profiles.PRESETS))
-    p.add_argument("--profile", help="设备画像: " + ", ".join(profiles.PROFILES))
+    p.add_argument("--preset", help="预设组合: " + ", ".join(PRESETS))
+    p.add_argument("--profile", help="设备画像: " + ", ".join(PROFILES))
     p.add_argument("--ram", type=int, help="内存 MB")
     p.add_argument("--cores", type=int, help="CPU 核心数")
     p.add_argument("--width", type=int)
@@ -830,7 +994,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("up", help="按数量并行启动（可自动创建 preset 实例）")
     p.add_argument("count", type=int)
-    p.add_argument("--preset", help="预设组合: " + ", ".join(profiles.PRESETS))
+    p.add_argument("--preset", help="预设组合: " + ", ".join(PRESETS))
     p.add_argument("--prefix", default="avm", help="实例名前缀，默认 avm")
     p.add_argument("--timeout", type=int, default=900, help="单台启动等待秒数")
     p.add_argument("--workers", type=int, default=16, help="并行度")
@@ -860,8 +1024,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pin", action="store_true")
     p.set_defaults(func=cmd_restart)
 
-    p = sub.add_parser("delete", help="删除实例及数据")
-    p.add_argument("name")
+    p = sub.add_parser("delete", help="删除实例及数据（支持多个）")
+    p.add_argument("names", nargs="+")
     p.add_argument("-y", "--yes", action="store_true")
     p.set_defaults(func=cmd_delete)
 
@@ -877,6 +1041,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("clone", help="从已有实例克隆一台新机")
     p.add_argument("source")
     p.add_argument("target")
+    p.add_argument("--fresh", action="store_true", help="不复制数据分区，首启由引擎重建")
     p.set_defaults(func=cmd_clone)
 
     p = sub.add_parser("snapshot", help="实例快照管理（需运行中）")
@@ -888,6 +1053,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("logs", help="查看实例模拟器日志")
     p.add_argument("name")
     p.add_argument("-n", "--lines", type=int, default=40)
+    p.add_argument("-f", "--follow", action="store_true", help="持续输出新增内容（Ctrl+C 退出）")
     p.set_defaults(func=cmd_logs)
 
     p = sub.add_parser("stats", help="采样宿主与实例性能指标")
@@ -986,8 +1152,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _route_to_daemon(argv: list[str]) -> int | None:
     """守护进程在跑时把状态变更命令交给它串行执行。"""
-    if runtime.INTERNAL or not argv or argv[0] not in daemon.ROUTES:
+    from . import runtime
+
+    # 先用轻量的 runtime 判断是否需要路由：非路由命令（tap/shell 等）不导入 daemon
+    if runtime.INTERNAL or not argv or argv[0] not in runtime.ROUTES:
         return None
+    from . import daemon
+
     cfg = load_config()
     if not daemon.is_running(cfg):
         return None

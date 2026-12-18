@@ -161,7 +161,7 @@ def update_config_key(cfg: Config, name: str, updates: dict[str, str]) -> None:
     config_file.write_text("\n".join(result) + "\n", encoding="utf-8")
 
 
-def clone(cfg: Config, source: str, target: str) -> Path:
+def clone(cfg: Config, source: str, target: str, fresh: bool = False) -> Path:
     if not exists(cfg, source):
         raise FileNotFoundError(f"源 AVD {source} 不存在")
     if exists(cfg, target):
@@ -169,11 +169,11 @@ def clone(cfg: Config, source: str, target: str) -> Path:
     src_dir = avd_dir(cfg, source)
     dst_dir = avd_dir(cfg, target)
     # 快照与 AVD 身份绑定，复制后引擎会判定不兼容，故始终排除
-    shutil.copytree(
-        src_dir,
-        dst_dir,
-        ignore=shutil.ignore_patterns("*.lock", "*.lock.*", "snapshots", "cache.img", "*.pid"),
-    )
+    patterns = ["*.lock", "*.lock.*", "snapshots", "cache.img", "*.pid"]
+    if fresh:
+        # 不复制数据分区：首启由引擎按系统镜像重建，省掉数 GB 顺序写
+        patterns.append("userdata-qemu.img*")
+    shutil.copytree(src_dir, dst_dir, ignore=shutil.ignore_patterns(*patterns))
     ini = ini_file(cfg, target)
     ini.write_text(
         "\n".join(

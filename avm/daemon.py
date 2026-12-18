@@ -2,15 +2,18 @@
 
 协议：127.0.0.1 上的单行 JSON。
   {"op": "ping"} / {"op": "shutdown"} / {"op": "call", "argv": [...]}
+启动时生成随机 token 写入 daemon.json，客户端每次请求都要带上，防止本机其他进程误操作。
 守护进程内部执行 CLI 时置 INTERNAL=True，避免命令再次路由回自身。
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hmac
 import io
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -21,20 +24,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import events, instance, runtime, store
+from . import adb, events, instance, runtime, store
 from .config import PROJECT_ROOT, Config, load_config
 from .locks import FileLock
+from .runtime import READ_OPS, ROUTES
 
-_SERVER = {"heartbeat": 0, "auto_heal": False, "calls": 0, "started_at": ""}
+_SERVER = {"heartbeat": 0, "auto_heal": False, "calls": 0, "started_at": "", "token": ""}
 
 CREATE_NO_WINDOW = 0x08000000
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
-
-ROUTES = {"create", "start", "stop", "restart", "up", "down", "health",
-          "delete", "snapshot", "clone"}
-
-# 只读/轻量命令走独立通道，不与长任务（如自愈重启）串行
-READ_OPS = {"health", "list", "info", "events", "stats", "logs", "plan", "host"}
 
 # 写通道优先级：数值越小越先执行；只影响排队顺序，不抢占已开始执行的任务
 PRIORITY_HIGH = 0
@@ -157,9 +155,12 @@ def request(cfg: Config, payload: dict, timeout: float = 30.0, info: dict | None
     info = info or _read_info(cfg)
     if not info:
         return None
+    body = dict(payload)
+    if info.get("token"):
+        body["token"] = info["token"]
     try:
         with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as sock:
-            sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8"))
             reader = sock.makefile("r", encoding="utf-8", newline="\n")
             line = reader.readline()
     except OSError:
@@ -202,12 +203,29 @@ def _run_write(cfg: Config, argv: list[str], timeout: float | None = None) -> tu
         return 4, f"错误: 写通道排队超时，{exc}\n"
 
 
+def _authorized(payload: dict) -> bool:
+    """校验请求携带的 token，缺失或错误一律拒绝。"""
+    expected = _SERVER.get("token") or ""
+    if not expected:
+        return True
+    return hmac.compare_digest(str(payload.get("token") or ""), expected)
+
+
 def _handle(cfg: Config, conn: socket.socket) -> None:
     with conn:
         try:
             reader = conn.makefile("r", encoding="utf-8", newline="\n")
             payload = json.loads(reader.readline() or "{}")
         except (OSError, ValueError):
+            return
+        if not _authorized(payload):
+            events.log(cfg, "daemon", "auth_reject", op=payload.get("op"))
+            try:
+                conn.sendall((json.dumps(
+                    {"ok": False, "code": 403, "error": "认证失败：缺少或错误的守护进程 token"},
+                    ensure_ascii=False) + "\n").encode("utf-8"))
+            except OSError:
+                pass
             return
         op = payload.get("op")
         try:
@@ -238,19 +256,71 @@ def _handle(cfg: Config, conn: socket.socket) -> None:
             pass
 
 
+# 巡检复用常驻 adb shell 会话：每实例每轮不再 spawn 一次 adb（13 开约省 0.9s/轮）
+_SESSIONS: dict[str, adb.ShellSession] = {}
+_SESSION_LOCK = threading.Lock()
+
+
+def _session_for(cfg: Config, name: str, record: dict) -> adb.ShellSession | None:
+    with _SESSION_LOCK:
+        session = _SESSIONS.get(name)
+        if session is not None:
+            return session
+        try:
+            session = adb.ShellSession(cfg, adb.serial(record))
+        except OSError:
+            return None
+        _SESSIONS[name] = session
+        return session
+
+
+def _drop_session(name: str) -> None:
+    with _SESSION_LOCK:
+        session = _SESSIONS.pop(name, None)
+    if session is not None:
+        session.close()
+
+
 def _heartbeat_loop(cfg: Config, interval: int, auto_heal: bool = False) -> None:
     healing: set[str] = set()
+    next_due: dict[str, float] = {}
+    slow_interval = max(interval, 30)
+    # 细粒度调度：已就绪实例退避到 slow_interval，未就绪的仍按 interval 巡检
+    tick = max(1.0, min(interval / 2 if interval else 1.0, 5.0))
     while True:
-        time.sleep(interval)
+        time.sleep(tick)
         try:
             state = instance.reconcile(cfg)
-            names = [name for name, record in state["instances"].items()
+            records = state["instances"]
+            names = [name for name, record in records.items()
                      if record.get("status") in ("running", "unhealthy")]
-            if not names:
+            for name in list(_SESSIONS):
+                if name not in names:
+                    _drop_session(name)
+            for name in list(next_due):
+                if name not in names:
+                    next_due.pop(name, None)
+            now = time.monotonic()
+            due = [name for name in names if next_due.get(name, 0.0) <= now]
+            if not due:
                 continue
-            with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
-                results = list(pool.map(lambda name: instance.probe(cfg, name), names))
+
+            def probe_one(name: str) -> dict:
+                record = records[name]
+                session = _session_for(cfg, name, record)
+                result = instance.probe(cfg, name, session, record)
+                if session is not None and result["state"] == "unreachable":
+                    # 会话可能已断开：关掉并让下一轮重建
+                    _drop_session(name)
+                return result
+
+            with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
+                results = list(pool.map(probe_one, due))
             changed = instance.apply_health(cfg, results)
+            for item in results:
+                record = records.get(item["name"]) or {}
+                ready = item["state"] == "ok" and record.get("booted_at")
+                next_due[item["name"]] = time.monotonic() + (slow_interval if ready else interval)
             if not auto_heal:
                 continue
             for name in changed:
@@ -258,6 +328,7 @@ def _heartbeat_loop(cfg: Config, interval: int, auto_heal: bool = False) -> None
                 if not record or record.get("status") != "unhealthy" or name in healing:
                     continue
                 healing.add(name)
+                _drop_session(name)
                 threading.Thread(target=_heal, args=(cfg, name, record.get("pid"), healing),
                                  daemon=True).start()
         except Exception:
@@ -314,6 +385,8 @@ def serve(cfg: Config, heartbeat: int = 0, auto_heal: bool = False) -> int:
         "auto_heal": auto_heal,
         "calls": 0,
         "started_at": datetime.now().isoformat(timespec="seconds"),
+        # 本地认证：随机 token 只写入 daemon.json，客户端请求必须携带
+        "token": secrets.token_hex(16),
     })
     info_path(cfg).write_text(json.dumps({
         "pid": os.getpid(),
@@ -333,6 +406,8 @@ def serve(cfg: Config, heartbeat: int = 0, auto_heal: bool = False) -> int:
             threading.Thread(target=_handle, args=(cfg, conn), daemon=True).start()
     finally:
         server.close()
+        for name in list(_SESSIONS):
+            _drop_session(name)
         try:
             info_path(cfg).unlink(missing_ok=True)
         except OSError:
