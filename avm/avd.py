@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -225,11 +226,24 @@ def _target_api(cfg: Config, name: str) -> str:
     return str(cfg.data["api_level"])
 
 
+def _rmtree_force(path: Path) -> None:
+    """删除目录树，遇到只读属性先解除再重试，避免静默留下残留文件。"""
+
+    def _onerror(func, target, _exc_info):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_onerror)
+
+
 def delete(cfg: Config, name: str) -> None:
     for path in (avd_dir(cfg, name), ini_file(cfg, name)):
         if path.is_dir():
             for attempt in range(3):
-                shutil.rmtree(path, ignore_errors=True)
+                _rmtree_force(path)
                 if not path.exists():
                     break
                 time.sleep(1)
