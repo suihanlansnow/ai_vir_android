@@ -36,6 +36,17 @@ def image_installed(cfg: Config, api: int, tag: str, abi: str) -> bool:
     return root.is_dir() and any(root.glob("*.img"))
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
 def list_images(cfg: Config) -> list[dict]:
     images: list[dict] = []
     if not cfg.sdk_root:
@@ -59,6 +70,8 @@ def list_images(cfg: Config) -> list[dict]:
                         "abi": abi_dir.name,
                         "path": str(abi_dir),
                         "usable": abi_dir.is_dir() and any(abi_dir.glob("*.img")),
+                        # 系统镜像全实例共享一份，大小决定删哪个 tag 最划算
+                        "size_gb": round(_dir_bytes(abi_dir) / (1024**3), 2),
                     }
                 )
     return images

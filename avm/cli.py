@@ -876,9 +876,11 @@ def cmd_images(args: argparse.Namespace) -> int:
         print("未安装任何系统镜像，执行: python avm.py image-install --api 33")
         return 0
     _print_table(
-        ["API", "TAG", "ABI", "可用"],
-        [[img["api"], img["tag"], img["abi"], "yes" if img["usable"] else "no"] for img in images],
+        ["API", "TAG", "ABI", "大小", "可用"],
+        [[img["api"], img["tag"], img["abi"], f"{img.get('size_gb', 0):.2f} GB",
+          "yes" if img["usable"] else "no"] for img in images],
     )
+    print("\n系统镜像由所有实例共享一份；只在用某一档时，删除其余 tag 可回收对应空间")
     return 0
 
 
