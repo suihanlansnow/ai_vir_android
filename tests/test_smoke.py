@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from avm import instance, profiles, store
+from avm import avd, instance, profiles, store
 from avm.config import Config
 from avm.daemon import PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, WriteLane
 from avm.hostinfo import HostInfo, budget
@@ -129,6 +129,51 @@ class ProfilesTest(unittest.TestCase):
     def test_unknown_profile(self):
         with self.assertRaises(ValueError):
             profiles.resolve("no-such-profile", HostInfo())
+
+
+class SlimTest(unittest.TestCase):
+    def _make_avd(self, cfg: Config, name: str) -> Path:
+        root = cfg.avd_home / f"{name}.avd"
+        (root / "snapshots" / "default_boot").mkdir(parents=True)
+        (root / "snapshots" / "default_boot" / "ram.img").write_bytes(b"r" * (2 * 1024 * 1024))
+        (root / "cache.img").write_bytes(b"c" * (512 * 1024))
+        (root / "userdata-qemu.img").write_bytes(b"u" * 1024)
+        return root
+
+    def test_slim_removes_snapshots_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            root = self._make_avd(cfg, "t01")
+            result = avd.slim(cfg, "t01")
+            self.assertFalse((root / "cache.img").exists())
+            # 用户数据必须保留，否则实例等于被重置
+            self.assertTrue((root / "userdata-qemu.img").exists())
+            self.assertIn("cache.img", result["removed"])
+            self.assertGreater(result["freed_mb"], 0)
+
+    def test_purge_deletes_snapshot_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            root = self._make_avd(cfg, "t03")
+            result = avd.slim(cfg, "t03", purge=True)
+            self.assertFalse((root / "snapshots").exists())
+            self.assertGreater(result["freed_mb"], 0)
+
+    def test_keep_snapshot_only_clears_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            root = self._make_avd(cfg, "t02")
+            result = avd.slim(cfg, "t02", keep_snapshot=True)
+            self.assertTrue((root / "snapshots" / "default_boot" / "ram.img").exists())
+            self.assertFalse((root / "cache.img").exists())
+            self.assertEqual(result["removed"], ["cache.img"])
+            self.assertEqual(result["sparsified"], [])
+
+    def test_slim_missing_avd_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _cfg(tmp)
+            with self.assertRaises(FileNotFoundError):
+                avd.slim(cfg, "no-such-avd")
 
 
 class HealthTest(unittest.TestCase):

@@ -70,7 +70,8 @@ python avm.py daemon stop
 | --- | --- |
 | 环境 | `init` `host` `plan` `images` `image-install` `install` |
 | 实例 | `create` `delete`（支持多个）`list` `info` `clone --fresh` |
-| 生命周期 | `start` `stop` `restart` `up` `down` `wait` |
+| 生命周期 | `start` `stop [--slim]` `restart` `up` `down` `wait` |
+| 磁盘 | `slim <name...>` / `slim --all`（回收快照与缓存占用） |
 | 观测 | `health` `events` `logs [-f]` `stats` `screenshot` |
 | 快照 | `snapshot list/save/load/delete` |
 | 设备 | `adb` `shell` `batch` `tap` `swipe` `text` `key` |
@@ -83,8 +84,36 @@ python avm.py daemon stop
 | 预设 | 镜像 | 分辨率 | 规格 | 说明 |
 | --- | --- | --- | --- | --- |
 | `atd-min` | `aosp_atd` | 720x1600@320 | 2 核 / 3072 MB / 6 GB | 自动化与多开默认，headless + host GPU |
+| `atd-2g` | `aosp_atd` | 720x1600@320 | 2 核 / 2048 MB / 3 GB | 更激进的内存档，单台稳态 RSS 约 2.46 GB |
 
 `atd-min` 的取舍来自实测：`google_apis` → `aosp_atd` 后单实例内存下降约 75%、稳态 CPU 下降约 96%；headless 渲染由 SwiftShader 换成 host GPU 后启动时间缩短约 24%。
+
+## 磁盘占用
+
+单台 AVD 目录逻辑大小约 2.5 GB，但拆开看几乎没有浪费在 userdata 上：
+
+| 文件 | 逻辑 | 实际占用 | 说明 |
+| --- | --- | --- | --- |
+| `userdata-qemu.img` | 3 GB（`disk.dataPartition.size`） | 6 MB | 稀疏基座，声明值不等于占用 |
+| `userdata-qemu.img.qcow2` | 随使用增长 | 约 400 MB | 真实写入的增量层 |
+| `snapshots/default_boot/ram.img` | 2048 MB | **2048 MB** | 按 `hw.ramSize` 预分配的 snapstorage |
+| `cache.img` | 66 MB | 5 MB | 冷启动缓存，可重建 |
+
+真正的浪费是 `ram.img`：实测 emulator 在启动后 3 秒内就按 `hw.ramSize` 把它预分配成实占文件，即使加了 `-no-snapshot` 也一样（内容全零，`Valid Data Length = 0`）。
+
+`avm slim` 会对它做 NTFS 稀疏化（`fsutil sparse setflag` + `setzerodata`），逻辑大小不变、物理占用归零；之后 emulator 会复用这个稀疏文件而不再重新分配，冷启动耗时不变。一次处理后单台稳定在约 445 MB：
+
+```bash
+python avm.py slim --all --skip-running   # 批量回收（推荐）
+python avm.py slim avm01                  # 单台
+python avm.py stop avm01 --slim           # 停止后顺手回收
+python avm.py slim avm01 --keep-snapshot  # 只清缓存，保留快速启动
+python avm.py slim avm01 --purge          # 直接删快照目录
+```
+
+首次启动的新实例仍会预分配 2 GB，需要在该实例停止后执行一次 `slim` 才会收敛；预置稀疏占位文件无效，emulator 首次启动会重写它。
+
+> `--keep-snapshot` 之外的模式都会把快速启动快照置零，依赖 quickboot 的场景请保留默认快照。userdata 也**不建议多实例共享**：emulator 的 `-read-only` 虽允许多实例挂同一 AVD，但不能保存快照且写入状态不落盘，并发写同一 userdata 镜像有损坏风险；需要批量一致环境请用 `clone --fresh`。
 
 ## 实测基线
 

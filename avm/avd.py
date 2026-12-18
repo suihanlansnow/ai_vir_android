@@ -1,11 +1,16 @@
 """AVD（Android 虚拟设备）文件生成与镜像探测。"""
 from __future__ import annotations
 
+import ctypes
+import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
 from .config import Config
+
+CREATE_NO_WINDOW = 0x08000000
 
 
 def avd_dir(cfg: Config, name: str) -> Path:
@@ -225,6 +230,123 @@ def disk_usage_gb(cfg: Config, name: str) -> float:
         if item.is_file():
             total += item.stat().st_size
     return round(total / (1024**3), 2)
+
+
+def allocated_bytes(path: Path) -> int:
+    """返回文件在磁盘上的实际占用（NTFS 稀疏/压缩后小于逻辑大小）。"""
+    logical = path.stat().st_size
+    if os.name != "nt":
+        return logical
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCompressedFileSizeW.restype = ctypes.c_ulong
+        kernel32.GetCompressedFileSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+        high = ctypes.c_ulong(0)
+        low = kernel32.GetCompressedFileSizeW(str(path), ctypes.byref(high))
+        value = (high.value << 32) | (low & 0xFFFFFFFF)
+        return logical if value >= 0xFFFFFFFE else value
+    except (AttributeError, OSError):
+        return logical
+
+
+def sparsify(path: Path) -> bool:
+    """把预分配但内容为空的文件转成 NTFS 稀疏文件，回收物理空间。
+
+    实测 emulator 在启动 3 秒内就会按 ``hw.ramSize`` 预分配
+    ``snapshots/<name>/ram.img``，与是否保存快照无关；``-no-snapshot``
+    场景下该文件内容全零，属纯占位浪费。置零后逻辑大小不变，emulator
+    下次启动会复用同一文件而不再重新分配（实测 on_disk 保持 0MB）。
+    """
+    if os.name != "nt":
+        return False
+    size = path.stat().st_size
+    if size <= 0:
+        return True
+    commands = (
+        ["fsutil", "sparse", "setflag", str(path)],
+        ["fsutil", "file", "setzerodata", "offset=0", f"length={size}", str(path)],
+    )
+    try:
+        for cmd in commands:
+            proc = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+            if proc.returncode != 0:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+# 快照里只有这两个文件按内存大小预分配，其余是可直接删除的辅助产物
+_SNAPSHOT_RAM_FILES = ("ram.img", "ram.bin")
+
+
+def slim(cfg: Config, name: str, keep_snapshot: bool = False, purge: bool = False) -> dict:
+    """回收 AVD 目录中可重建的占用，返回回收明细。
+
+    :param keep_snapshot: 为 True 时只清理 cache，完全不动快照（快速启动仍可用）。
+    :param purge: 为 True 时直接删除快照目录，而不是原地稀疏化。
+    """
+    root = avd_dir(cfg, name)
+    if not root.is_dir():
+        raise FileNotFoundError(f"AVD {name} 不存在")
+
+    freed = 0
+    removed: list[str] = []
+    skipped: list[str] = []
+    sparsified: list[str] = []
+
+    def _drop(path: Path, label: str) -> None:
+        nonlocal freed
+        size = allocated_bytes(path)
+        try:
+            path.unlink()
+        except OSError:
+            skipped.append(label)
+            return
+        freed += size
+        removed.append(label)
+
+    # 冷启动缓存：始终可删，首启会重建
+    for filename in ("cache.img", "cache.img.qcow2"):
+        candidate = root / filename
+        if candidate.is_file():
+            _drop(candidate, filename)
+
+    if keep_snapshot:
+        return {"name": name, "freed_mb": round(freed / (1024**2), 1),
+                "removed": removed, "sparsified": sparsified, "skipped": skipped}
+
+    snapshots = root / "snapshots"
+    if snapshots.is_dir():
+        if purge:
+            for path in sorted(snapshots.rglob("*")):
+                if path.is_file():
+                    _drop(path, f"snapshots/{path.relative_to(snapshots)}")
+            shutil.rmtree(snapshots, ignore_errors=True)
+        else:
+            for path in sorted(snapshots.rglob("*")):
+                if not path.is_file():
+                    continue
+                label = f"{path.parent.name}/{path.name}"
+                if path.name in _SNAPSHOT_RAM_FILES:
+                    size = allocated_bytes(path)
+                    if size == 0:
+                        continue
+                    if sparsify(path):
+                        freed += size
+                        sparsified.append(label)
+                    else:
+                        # 稀疏化不可用（非 NTFS / fsutil 失败）时退化为删除
+                        _drop(path, label)
+                else:
+                    _drop(path, label)
+    return {
+        "name": name,
+        "freed_mb": round(freed / (1024**2), 1),
+        "removed": removed,
+        "sparsified": sparsified,
+        "skipped": skipped,
+    }
 
 
 def memory_of(cfg: Config, name: str) -> dict:

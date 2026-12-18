@@ -227,10 +227,65 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    from . import instance
+    from . import avd, instance
 
     cfg = load_config()
-    instance.stop(cfg, _require_name(args.name), force=args.force)
+    name = _require_name(args.name)
+    instance.stop(cfg, name, force=args.force)
+    if getattr(args, "slim", False):
+        result = avd.slim(cfg, name, keep_snapshot=False)
+        print(_slim_line(result))
+    return 0
+
+
+def _slim_line(result: dict) -> str:
+    parts = []
+    if result["sparsified"]:
+        parts.append(f"稀疏化 {', '.join(result['sparsified'])}")
+    if result["removed"]:
+        parts.append(f"删除 {', '.join(result['removed'])}")
+    detail = "；".join(parts) or "无可清理项"
+    return f"{result['name']}: 回收 {result['freed_mb']:.1f} MB（{detail}）"
+
+
+def cmd_slim(args: argparse.Namespace) -> int:
+    from . import avd, instance
+
+    cfg = load_config()
+    if args.all:
+        names = sorted(p.name[: -len(".avd")] for p in cfg.avd_home.glob("*.avd") if p.is_dir())
+    else:
+        if not args.names:
+            raise SystemExit("用法: python avm.py slim <实例名...> | --all [--keep-snapshot|--purge]")
+        names = [_require_name(name) for name in args.names]
+    if not names:
+        print("没有可清理的实例")
+        return 0
+
+    total = 0.0
+    blocked: list[str] = []
+    for name in names:
+        if args.skip_running and instance.is_running(cfg, name):
+            blocked.append(name)
+            continue
+        try:
+            result = avd.slim(cfg, name, keep_snapshot=args.keep_snapshot, purge=args.purge)
+        except FileNotFoundError as exc:
+            print(f"  {name}: {exc}")
+            continue
+        total += result["freed_mb"]
+        print(f"  {_slim_line(result)}")
+        if result["skipped"]:
+            blocked.append(name)
+            print(f"    跳过（占用中）: {', '.join(result['skipped'])}")
+
+    print(f"\n合计回收 {total / 1024:.2f} GB / {total:.0f} MB")
+    if blocked:
+        print(f"以下实例仍在运行或文件被占用，未完全清理: {', '.join(blocked)}")
+    if not args.keep_snapshot and not args.purge:
+        print("提示: 快照文件已原地稀疏化，物理占用归零且下次启动会复用，不影响冷启动耗时")
+    elif args.purge:
+        print("提示: 已删除快照目录，下次启动为冷启动（实测 atd-2g 约 65s）")
     return 0
 
 
@@ -1039,7 +1094,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stop", help="停止实例")
     p.add_argument("name")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--slim", action="store_true", help="停止后回收快照与缓存占用（每台约 2GB）")
     p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("slim", help="回收 AVD 中可重建的占用（快照占位 + 缓存）")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--all", action="store_true", help="处理全部 AVD")
+    p.add_argument("--keep-snapshot", action="store_true", help="保留快速启动快照，只清缓存")
+    p.add_argument("--purge", action="store_true", help="删除整个快照目录（默认改为原地稀疏化）")
+    p.add_argument("--skip-running", action="store_true", help="跳过正在运行的实例")
+    p.set_defaults(func=cmd_slim)
 
     p = sub.add_parser("restart", help="重启实例")
     p.add_argument("name")
