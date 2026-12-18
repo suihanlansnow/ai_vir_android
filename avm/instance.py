@@ -531,7 +531,11 @@ def _wait_boot(cfg: Config, record: dict, pid: int, timeout: int) -> tuple[bool,
             break
         time.sleep(1)
 
-    adb.run(cfg, ["shell", "input", "keyevent", "82"], serial_id, timeout=10)
+    # 解锁事件只是顺手点亮屏幕，设备忙时 adb input 可能超时，不能因此否掉已完成的引导
+    try:
+        adb.run(cfg, ["shell", "input", "keyevent", "82"], serial_id, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return True, {"boot_ready_s": boot_ready_s, "ui_ready_s": ui_ready_s}
 
 

@@ -53,7 +53,10 @@ def wait_boot(cfg: Config, record: dict, timeout: int = 600, interval: float = 3
         try:
             proc = run(cfg, ["shell", "getprop", "sys.boot_completed"], serial_id, timeout=15)
             if proc.returncode == 0 and "1" in proc.stdout:
-                run(cfg, ["shell", "input", "keyevent", "82"], serial_id, timeout=10)
+                try:
+                    run(cfg, ["shell", "input", "keyevent", "82"], serial_id, timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
                 return True
         except (OSError, subprocess.TimeoutExpired):
             pass
