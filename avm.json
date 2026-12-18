@@ -1,0 +1,24 @@
+{
+  "sdk_root": "auto",
+  "java_home": "auto",
+  "avd_home": ".avm/avd",
+  "api_level": 33,
+  "image_tag": "google_apis",
+  "abi": "x86_64",
+  "emulator_args": [
+    "-feature",
+    "-Vulkan"
+  ],
+  "defaults": {
+    "profile": "pixel_5",
+    "headless": false,
+    "gpu_mode": "auto",
+    "snapshot": true,
+    "boot_timeout": 600
+  },
+  "limits": {
+    "reserve_ram_mb": 8192,
+    "reserve_cores": 2,
+    "max_instances": 0
+  }
+}

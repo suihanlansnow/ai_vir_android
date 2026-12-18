@@ -1,0 +1,139 @@
+# AVM — Android 虚拟机管理器
+
+面向 Windows 的安卓模拟器管理框架：硬件自探测、按剩余资源自动推算规格、多开编排、状态对账、守护进程化与跨进程文件锁。目标是让「一台机器稳定跑十几开 Android 模拟器」成为可重复、可观测、可自动化的操作。
+
+## 特性
+
+- **硬件自配置**：读取 CPU 物理核/逻辑核、内存、GPU、显存、磁盘，按 `reserve` 预留值推算单实例可用规格与最大并行数量（CPU / 内存 / 磁盘 / 显存四维取最小值）。
+- **免 avdmanager 创建 AVD**：直接写入 `config.ini`，不依赖 Java 与 `avdmanager`，创建耗时亚秒级。
+- **镜像可选**：`aosp_atd`（自动化/多开首选，资源占用显著更低）与 `google_apis`（需要 GMS/Play 服务时使用）。
+- **多开编排**：`up` / `down` 按数量并行创建与启停；`batch` 把多条设备命令合并为单次 adb 调用。
+- **启动可靠性**：两段式就绪判定（`sys.boot_completed` → `window` 服务）；脏关机自动跳过快照加载；快照损坏/不兼容自动冷启动重试。
+- **状态一致性**：`state.json` 原子写入 + 跨进程字节区间锁；进程存活用「退出码 + 进程创建时间」双重校验，规避 PID 复用误判；四方对账（进程 / AVD 目录 / 端口 / 状态字段）。
+- **守护进程**：单实例常驻，串行化状态变更；读通道与写通道分离；写通道按命令优先级排队并可设置排队超时；周期巡检与可选自愈；启动时接管已在运行的实例。
+- **可观测**：`events.jsonl` 生命周期事件（含轮转）、原生采样的 `stats`（33 ms/次）、实例日志按 20 MB × 3 轮转。
+- **AI 自动化友好**：`tap` / `swipe` / `text` / `key` / `install` / `screenshot` / `shell` / `batch` 全部走统一 CLI。
+
+## 环境要求
+
+- Windows 10/11（依赖 WHPX / Hyper-V 硬件加速）
+- Python 3.11+
+- Android SDK：`emulator` + `platform-tools`（未配置 `sdk_root` 时会自动探测 `LOCALAPPDATA\Android\Sdk`）
+- BIOS 中开启虚拟化；`python avm.py host` 可确认加速是否可用
+
+## 快速开始
+
+```bash
+python avm.py init                      # 生成 avm.json
+python avm.py host                      # 查看硬件与预算
+python avm.py plan --profile atd-min    # 查看该预设的规格与可开数量
+python avm.py create avm01 --preset atd-min
+python avm.py start avm01               # 冷启动；有快照时走 quickboot
+python avm.py health                    # 探活（进程 / adb / 引导完成）
+```
+
+多开：
+
+```bash
+python avm.py up 6 --preset atd-min      # 自动创建并并行启动 avm01..avm06
+python avm.py health
+python avm.py down                       # 并行优雅停止全部运行中实例
+```
+
+开启守护进程（推荐长期使用时启用）：
+
+```bash
+python avm.py daemon start --heartbeat 10 --auto-heal
+python avm.py daemon status
+python avm.py daemon stop
+```
+
+守护进程在跑时，状态变更类命令会自动路由给它串行执行；调试想绕过时加 `--local`。
+
+## 命令一览
+
+| 分类 | 命令 |
+| --- | --- |
+| 环境 | `init` `host` `plan` `images` `image-install` `install` |
+| 实例 | `create` `delete` `list` `info` `clone` |
+| 生命周期 | `start` `stop` `restart` `up` `down` `wait` |
+| 观测 | `health` `events` `logs` `stats` `screenshot` |
+| 快照 | `snapshot list/save/load/delete` |
+| 设备 | `adb` `shell` `batch` `tap` `swipe` `text` `key` |
+| 守护进程 | `daemon start/stop/status` |
+
+常用参数：`--preset`、`--ram`、`--cores`、`--width/--height/--density`、`--gpu`、`--headless`、`--no-snapshot`、`--pin`、`--timeout`。
+
+## 预设
+
+| 预设 | 镜像 | 分辨率 | 规格 | 说明 |
+| --- | --- | --- | --- | --- |
+| `atd-min` | `aosp_atd` | 720x1600@320 | 2 核 / 3072 MB / 6 GB | 自动化与多开默认，headless + host GPU |
+
+`atd-min` 的取舍来自实测：`google_apis` → `aosp_atd` 后单实例内存下降约 75%、稳态 CPU 下降约 96%；headless 渲染由 SwiftShader 换成 host GPU 后启动时间缩短约 24%。
+
+## 实测基线
+
+| 场景 | 结果 |
+| --- | --- |
+| 单实例（atd-min, 720p） | 约 2.4 GB RSS，稳态 0.11 核，冷启动约 57 s |
+| 单实例（google_apis, 1080p, 4C/4G） | 约 4.45 GB RSS，稳态 0.49 核，冷启动约 145 s |
+| 快照恢复 | 约 10–13 s（冷启动的 1/5） |
+| 13 开验证 | 13/13 就绪，稳态 CPU 23.1%，内存占用 49 GB，总 RSS 33.2 GB，adb 94–111 ms |
+| 上限推算 | 约 17–18 开（受内存约束，显存约 59 MB/实例不构成瓶颈） |
+
+CPU 绑核属于负优化（多开下启动时间 +41%、稳态 CPU +59%），因此默认关闭，仅在需要隔离抖动的少开场景使用 `--pin`。
+
+## 架构
+
+```
+avm/
+  cli.py        # argparse 命令树、守护进程路由、批量编排
+  daemon.py     # 常驻进程：JSON RPC、单例锁、读/写通道、巡检与自愈
+  instance.py   # 生命周期：端口编排、启动/停止、就绪判定、探活、对账
+  store.py      # state.json 原子写入 + 跨进程锁
+  locks.py      # Windows 字节区间文件锁
+  avd.py        # 直接生成 AVD 目录与 config.ini、克隆、删除
+  hostinfo.py   # 硬件探测与四维预算
+  profiles.py   # 预设与规格解析、显存估算
+  metrics.py    # 原生进程采样（CPU/RSS）
+  events.py     # events.jsonl 事件流
+  adb.py        # adb 封装、批量命令、常驻 shell 会话
+  sdk.py        # SDK 路径与镜像安装
+  errors.py     # 错误类型与退出码
+```
+
+### 状态模型
+
+`created → starting → running → (unhealthy) → stopped`，异常路径为 `crashed`（启动中进程消失）、`orphaned`（AVD 目录缺失）。所有状态写入都经过 `store`，跨进程由 `state.lock` 串行化。
+
+### 守护进程协议
+
+127.0.0.1 上的单行 JSON，端口由系统分配并写入 `.avm/avd/daemon.json`：
+
+```json
+{"op": "ping"}
+{"op": "shutdown"}
+{"op": "call", "argv": ["start", "avm01"], "timeout": 600}
+```
+
+- 单例：`.avm/avd/daemon.lock` 在进程生命周期内持有，重复启动直接拒绝。
+- 读通道：`health` / `list` / `info` / `events` / `stats` / `logs` / `plan` / `host` 不与长任务互斥。
+- 写通道：按优先级排队（`stop`/`delete`/`restart`/`snapshot`/`clone` 高于 `start`/`create`/`up`/`down`，自愈最低），排队默认 600 s 超时。
+- 自愈：巡检发现不可恢复实例时重启，重启前二次校验 pid 与状态，避免误杀人工刚重启的实例。
+
+## 目录结构
+
+```
+avm.json            # 配置（sdk_root、预设默认值、资源预留）
+avm.py              # 入口
+.avm/avd/           # AVD 文件、state.json、锁、日志（不入库）
+shots/              # 截图输出（不入库）
+```
+
+## 已知限制
+
+- 仅支持 Windows（依赖 `msvcrt` 文件锁与 `taskkill`）。
+- 快照与 AVD 身份/版本强绑定，无法跨实例复制复用，克隆实例仍需冷启动。
+- `--pin` 绑核仅影响模拟器主进程，其子进程继承亲和性但不做单独调度。
+- 守护进程被强杀后，其巡检与自愈能力随之失效；实例进程本身不受影响，重新启动守护进程会自动接管。

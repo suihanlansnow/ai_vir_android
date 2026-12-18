@@ -1,0 +1,17 @@
+# 运行期数据（AVD、状态、锁、日志）
+.avm/
+
+# 截图与临时输出
+shots/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 其他
+*.log
+.DS_Store
+Thumbs.db
