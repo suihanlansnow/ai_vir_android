@@ -99,6 +99,25 @@
   .st-crashed, .st-orphaned, .st-unhealthy { color: var(--red); background: rgba(239,95,95,.12); }
   .card .spec { color: var(--muted); font-size: 12px; display: grid; gap: 3px; }
   .card .spec b { color: var(--text); font-weight: 500; }
+  .card .screen {
+    position: relative;
+    background: #05070a;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+    aspect-ratio: 9 / 19.5;
+    margin-bottom: 10px;
+    display: grid;
+    place-items: center;
+  }
+  .card .screen img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    cursor: zoom-in;
+  }
+  .card .screen .off { color: var(--muted); font-size: 12px; display: none; }
   #result {
     margin-top: 20px;
     background: var(--panel);
@@ -172,20 +191,61 @@ function render() {
     box.innerHTML = '<div class="empty">还没有实例，先在命令行执行 create</div>';
     return;
   }
-  box.innerHTML = devices.map((d) => `
-    <div class="card">
-      <div class="top">
-        <span class="no">${d.index}</span>
-        <span class="name">${d.name}</span>
-        <span class="status st-${d.status}">${d.status}</span>
-      </div>
-      <div class="spec">
-        <span>分辨率 <b>${d.resolution}</b></span>
-        <span>内存 <b>${d.ram_mb || '-'} MB</b> · 核数 <b>${d.cores || '-'}</b></span>
-        <span>运行 <b>${d.status === 'running' ? uptime(d.booted_at) : '-'}</b></span>
-        <span>序列号 <b>${d.serial || '-'}</b></span>
-      </div>
-    </div>`).join('');
+  const placeholder = box.querySelector('.empty');
+  if (placeholder) placeholder.remove();
+
+  const seen = new Set();
+  devices.forEach((d) => {
+    seen.add(d.name);
+    let card = box.querySelector(`.card[data-name="${d.name}"]`);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'card';
+      card.dataset.name = d.name;
+      card.innerHTML = `
+        <div class="top">
+          <span class="no"></span>
+          <span class="name"></span>
+          <span class="status"></span>
+        </div>
+        <div class="screen"><img alt="${d.name} 实时画面"><span class="off">未运行</span></div>
+        <div class="spec"></div>`;
+      const img = card.querySelector('.screen img');
+      const off = card.querySelector('.screen .off');
+      img.onload = () => { off.style.display = 'none'; };
+      img.onerror = () => { off.style.display = 'block'; };
+      img.onclick = () => { if (img.src) window.open(img.src, '_blank'); };
+      box.appendChild(card);
+    }
+    card.querySelector('.no').textContent = d.index;
+    card.querySelector('.name').textContent = d.name;
+    const badge = card.querySelector('.status');
+    badge.textContent = d.status;
+    badge.className = 'status st-' + d.status;
+    card.querySelector('.spec').innerHTML = `
+      <span>分辨率 <b>${d.resolution}</b></span>
+      <span>内存 <b>${d.ram_mb || '-'} MB</b> · 核数 <b>${d.cores || '-'}</b></span>
+      <span>运行 <b>${d.status === 'running' ? uptime(d.booted_at) : '-'}</b></span>
+      <span>序列号 <b>${d.serial || '-'}</b></span>`;
+
+    const img = card.querySelector('.screen img');
+    const off = card.querySelector('.screen .off');
+    if (d.status === 'running') {
+      off.textContent = '等待画面…';
+      img.style.display = 'block';
+      // 后端每 5 秒更新一次缓存帧，这里跟着换 src 即可，重复下载同一帧也无所谓
+      img.src = '/api/screen/' + encodeURIComponent(d.name) + '?t=' + Date.now();
+    } else {
+      off.textContent = '未运行';
+      img.style.display = 'none';
+      img.removeAttribute('src');
+      off.style.display = 'block';
+    }
+  });
+
+  box.querySelectorAll('.card').forEach((card) => {
+    if (!seen.has(card.dataset.name)) card.remove();
+  });
 }
 
 async function refresh() {

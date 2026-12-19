@@ -7,16 +7,20 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from . import adb, instance, store
 from .config import Config, load_config
 
 MAX_WORKERS = 8
+SCREEN_INTERVAL = 5
 _UI_FILE = Path(__file__).parent / "webui.html"
 
 _RANGE = re.compile(r"(\d+)\s*(?:[-~到至])\s*(\d+)")
@@ -204,8 +208,82 @@ def run_batch(cfg: Config, targets: list[str], action: str, params: dict) -> lis
     return sorted(results, key=lambda item: item["device"])
 
 
+def _grab(cfg: Config, record: dict) -> bytes | None:
+    """直接取 PNG 字节流，不落盘。设备忙时 adb 可能超时，按无帧处理。"""
+    try:
+        proc = adb.run(cfg, ["exec-out", "screencap", "-p"], adb.serial(record), timeout=15, text=False)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode == 0 and proc.stdout:
+        return proc.stdout
+    return None
+
+
+class ScreenCache:
+    """后台轮询抓屏，页面只读缓存帧。
+
+    单次截图约 2 秒，如果让前端同步拉，N 台设备会把页面拖到几分钟才刷完，
+    所以抓屏放在后台线程里并发做，HTTP 接口只返回最近一帧。
+    """
+
+    def __init__(self, cfg: Config, interval: float = SCREEN_INTERVAL):
+        self.cfg = cfg
+        self.interval = interval
+        self._frames: dict[str, tuple[float, bytes]] = {}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="avm-screen", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def frame(self, name: str) -> bytes | None:
+        with self._lock:
+            item = self._frames.get(name)
+        return item[1] if item else None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._round()
+            except Exception:  # 单轮出错（锁竞争、adb 超时等）不能杀死后台抓屏线程
+                pass
+            self._stop.wait(self.interval)
+
+    def _round(self) -> None:
+        state = instance.reconcile(self.cfg)
+        running = [
+            (name, record)
+            for name, record in state["instances"].items()
+            if record.get("status") == "running"
+        ]
+        with self._lock:
+            alive = {name for name, _ in running}
+            for name in list(self._frames):
+                if name not in alive:
+                    self._frames.pop(name, None)
+        if not running:
+            return
+        workers = min(MAX_WORKERS, len(running))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_grab, self.cfg, record): name for name, record in running}
+            for future in as_completed(futures):
+                name = futures[future]
+                try:
+                    data = future.result()
+                except Exception:
+                    data = None
+                if data:
+                    with self._lock:
+                        self._frames[name] = (time.time(), data)
+            self._stop.wait(self.interval)
+
+
 class _Handler(BaseHTTPRequestHandler):
     cfg: Config = None  # type: ignore[assignment]
+    screens: ScreenCache = None  # type: ignore[assignment]
     server_version = "avm-web/1.0"
 
     def _send(self, code: int, body: bytes | dict, content_type: str = "application/json; charset=utf-8") -> None:
@@ -225,6 +303,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, _UI_FILE.read_bytes(), "text/html; charset=utf-8")
         elif path == "/api/devices":
             self._send(200, {"devices": list_devices(self.cfg)})
+        elif path.startswith("/api/screen/"):
+            name = unquote(path[len("/api/screen/"):])
+            data = self.screens.frame(name) if self.screens else None
+            if data:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                # 还没抓到帧（启动中或刚停止），前端据此显示占位文字
+                self._send(503, {"error": "画面尚未就绪"})
         else:
             self._send(404, {"error": "not found"})
 
@@ -262,14 +353,19 @@ class _Handler(BaseHTTPRequestHandler):
 
 def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8080) -> int:
     _Handler.cfg = cfg
+    screens = ScreenCache(cfg)
+    screens.start()
+    _Handler.screens = screens
     httpd = ThreadingHTTPServer((host, port), _Handler)
     print(f"Web 控制台已启动: http://{host}:{port}")
+    print(f"后台抓屏: 每 {SCREEN_INTERVAL}s 一轮，只抓运行中的实例")
     print("提示: 模拟器由本进程托管，关闭控制台（Ctrl+C）会连带停止它们")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n正在关闭 Web 控制台")
     finally:
+        screens.stop()
         httpd.server_close()
     return 0
 
