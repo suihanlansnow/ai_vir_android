@@ -10,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
-from avm import avd, instance, profiles, store
+from avm import avd, instance, profiles, store, web
 from avm.config import Config
 from avm.daemon import PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_NORMAL, WriteLane
 from avm.hostinfo import HostInfo, budget
@@ -175,6 +175,56 @@ class SlimTest(unittest.TestCase):
             cfg = _cfg(tmp)
             with self.assertRaises(FileNotFoundError):
                 avd.slim(cfg, "no-such-avd")
+
+
+class WebCommandTest(unittest.TestCase):
+    """自然语言指令解析：只验证拆解结果，不启动服务器、不碰 adb。"""
+
+    def setUp(self):
+        self.devices = [
+            {
+                "index": index,
+                "name": f"avm{index:02d}",
+                "status": "running" if index <= 5 else "stopped",
+            }
+            for index in range(1, 11)
+        ]
+
+    def test_range_open_url(self):
+        plan = web.parse_command("1-10号设备打开 https://example.com", self.devices)
+        self.assertEqual(plan["action"], "open")
+        self.assertEqual(plan["params"]["url"], "https://example.com")
+        self.assertEqual(len(plan["targets"]), 10)
+
+    def test_install_absolute_path(self):
+        plan = web.parse_command(r"给1-3号安装 D:\app\test.apk", self.devices)
+        self.assertEqual(plan["action"], "install")
+        self.assertEqual(plan["params"]["apk"], r"D:\app\test.apk")
+        self.assertEqual(plan["targets"], ["avm01", "avm02", "avm03"])
+
+    def test_all_stop(self):
+        plan = web.parse_command("全部停止", self.devices)
+        self.assertEqual(plan["action"], "stop")
+        self.assertEqual(len(plan["targets"]), 10)
+
+    def test_number_list(self):
+        plan = web.parse_command("1,3,5号截图", self.devices)
+        self.assertEqual(plan["action"], "screenshot")
+        self.assertEqual(plan["targets"], ["avm01", "avm03", "avm05"])
+
+    def test_tap_coordinates(self):
+        plan = web.parse_command("1号点击 540 1200", self.devices)
+        self.assertEqual(plan["action"], "tap")
+        self.assertEqual(plan["params"], {"x": 540, "y": 1200})
+
+    def test_start_defaults_to_stopped_devices(self):
+        plan = web.parse_command("启动", self.devices)
+        self.assertEqual(plan["action"], "start")
+        self.assertEqual(plan["targets"], [f"avm{index:02d}" for index in range(6, 11)])
+
+    def test_unknown_command_returns_error(self):
+        plan = web.parse_command("帮我把天气查一下", self.devices)
+        self.assertIn("error", plan)
 
 
 class HealthTest(unittest.TestCase):

@@ -13,6 +13,7 @@
 - **守护进程**：单实例常驻，串行化状态变更；读通道与写通道分离；写通道按命令优先级排队并可设置排队超时；巡检复用常驻 adb 会话、已就绪实例自动退避；启动时接管已在运行的实例；本地 token 认证。
 - **可观测**：`events.jsonl` 生命周期事件（含轮转）、原生采样的 `stats`（宿主 CPU/内存 + 实例 CPU/RSS + GPU 利用率与显存）、实例日志按 20 MB × 3 轮转，`logs -f` 可持续跟踪。
 - **AI 自动化友好**：`tap` / `swipe` / `text` / `key` / `install` / `screenshot` / `shell` / `batch` 全部走统一 CLI，且按命令懒导入模块（短命令不再加载采样/探测链）。
+- **Web 控制台**：`web` 起一个本地网页，卡片式查看全部实例状态，并用一句中文批量下发操作（“1-10号设备打开 https://example.com”“给1-3号安装 D:\app\test.apk”），规则解析、无外部依赖。
 
 ## 环境要求
 
@@ -64,6 +65,27 @@ python avm.py daemon stop
 
 守护进程在跑时，状态变更类命令会自动路由给它串行执行；调试想绕过时加 `--local`。
 
+开启 Web 控制台（浏览器里管理并批量操作）：
+
+```bash
+python avm.py web --port 8080
+```
+
+打开 <http://127.0.0.1:8080>。页面顶部是设备卡片（序号、状态、分辨率、内存、运行时长），下方是指令框。指令用中文写，解析走规则匹配，覆盖面：
+
+| 指令示例 | 效果 |
+| --- | --- |
+| `1-10号设备打开 https://example.com` | 对 1-10 号执行 `am start -a VIEW -d <url>` |
+| `给1-3号安装 D:\app\test.apk` | 对 1-3 号执行 `adb install -r` |
+| `全部截图` | 对所有运行中实例截图，文件落在 `shots/` |
+| `1号点击 540 1200` | 点击指定坐标 |
+| `2号返回` / `全部回桌面` | 发送 BACK / HOME |
+| `全部停止` / `启动` | 停止全部运行中 / 启动全部未运行 |
+
+序号按实例名排序，从 1 开始。没写范围时，启动类默认挑未运行的实例，其余默认挑运行中的。指令解析不出来会直接提示支持的动作，不会误执行。
+
+模拟器由 Web 进程托管，关闭控制台（Ctrl+C）会连带停止它们。注意：Web 服务目前没有登录认证，只监听 `127.0.0.1`，不要绑到对外地址。
+
 ## 命令一览
 
 | 分类 | 命令 |
@@ -76,6 +98,7 @@ python avm.py daemon stop
 | 快照 | `snapshot list/save/load/delete` |
 | 设备 | `adb` `shell` `batch` `tap` `swipe` `text` `key` |
 | 守护进程 | `daemon start/stop/status` |
+| 网页 | `web [--host] [--port]`（浏览器管理 + 中文批量指令） |
 
 常用参数：`--preset`、`--ram`、`--cores`、`--width/--height/--density`、`--gpu`、`--headless`、`--no-snapshot`、`--pin`、`--timeout`。
 
@@ -143,6 +166,8 @@ avm/
   runtime.py    # 进程内共享标志与命令分类（路由判断不导入 daemon）
   events.py     # events.jsonl 事件流
   adb.py        # adb 封装、批量命令、常驻 shell 会话
+  web.py        # 本地 HTTP 服务 + 中文指令解析 + 批量执行
+  webui.html    # 单页控制台（原生 JS，无构建）
   sdk.py        # SDK 路径与镜像安装
   errors.py     # 错误类型与退出码
 ```

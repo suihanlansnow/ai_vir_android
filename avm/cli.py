@@ -718,6 +718,12 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     raise RuntimeFailure("守护进程启动超时")
 
 
+def cmd_web(args: argparse.Namespace) -> int:
+    from . import web
+
+    return web.serve(load_config(), args.host, args.port)
+
+
 def cmd_health(args: argparse.Namespace) -> int:
     from . import adb, events, instance, store
 
@@ -1181,6 +1187,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--heartbeat", type=int, default=10, help="巡检间隔秒数，0 关闭")
     p.add_argument("--auto-heal", action="store_true", help="巡检发现故障自动重启")
     p.set_defaults(func=cmd_daemon)
+
+    p = sub.add_parser("web", help="启动 Web 控制台（浏览器管理多开设备并批量下发指令）")
+    p.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
+    p.add_argument("--port", type=int, default=8080, help="监听端口")
+    p.set_defaults(func=cmd_web)
 
     p = sub.add_parser("health", help="实例健康检查（可循环与自愈）")
     p.add_argument("names", nargs="*")
