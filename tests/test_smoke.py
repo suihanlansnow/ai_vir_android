@@ -159,14 +159,15 @@ class SlimTest(unittest.TestCase):
             self.assertFalse((root / "snapshots").exists())
             self.assertGreater(result["freed_mb"], 0)
 
-    def test_keep_snapshot_only_clears_cache(self):
+    def test_keep_snapshot_does_not_touch_cache(self):
+        # 快照引用 cache 分区，删掉会导致快照加载失败，因此保留快照时不应清理
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _cfg(tmp)
             root = self._make_avd(cfg, "t02")
             result = avd.slim(cfg, "t02", keep_snapshot=True)
             self.assertTrue((root / "snapshots" / "default_boot" / "ram.img").exists())
-            self.assertFalse((root / "cache.img").exists())
-            self.assertEqual(result["removed"], ["cache.img"])
+            self.assertTrue((root / "cache.img").exists())
+            self.assertEqual(result["removed"], [])
             self.assertEqual(result["sparsified"], [])
 
     def test_slim_missing_avd_raises(self):

@@ -439,9 +439,21 @@ def start(
         record["health_fail"] = 0
         store.put(cfg, name, record)
         events.log(cfg, name, "ready", **info)
+        # 快照可能因脏标记或与 userdata 不一致被 emulator 内部回退冷启动，
+        # 标签按实际引导耗时判定，避免把 60s 的冷启动谎报成快照启动
+        boot_s = info.get("boot_ready_s") or 999
+        if snapshot_mode == "off":
+            mode_label = "无快照"
+        elif snapshot_mode == "load" and boot_s < 40:
+            # 快照加载实测 9–30s（部分脏页需重放），完全冷启动 58–62s
+            mode_label = "快照启动"
+        elif snapshot_mode == "load":
+            mode_label = "冷启动（快照不可用）"
+        else:
+            mode_label = "冷启动"
         extra = ""
         if info.get("boot_ready_s"):
-            extra = f"（引导 {info['boot_ready_s']}s"
+            extra = f"（{mode_label}，引导 {info['boot_ready_s']}s"
             extra += f"，UI 就绪 {info['ui_ready_s']}s" if info.get("ui_ready_s") else ""
             extra += f"，桌面就绪 {info['home_ready_s']}s）" if info.get("home_ready_s") else "）"
         print(f"已就绪: {record['adb_serial']}{extra}")
@@ -618,7 +630,10 @@ def stop(cfg: Config, name: str, force: bool = False) -> dict:
             adb.run(cfg, ["emu", "kill"], serial_id, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             pass
-        deadline = time.time() + 20
+        # emulator 退出前要把整个 RAM 写进快照，4GB 实例实测超过 20s；
+        # 等待不足会被强杀，快照写坏后下次只能冷启动（18s → 60s）
+        snapshot_wait = 25 + int(record.get("ram_mb", 2048) or 2048) // 128
+        deadline = time.time() + snapshot_wait
         while time.time() < deadline and _pid_alive(pid, created):
             time.sleep(0.5)
 

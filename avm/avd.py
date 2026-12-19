@@ -333,11 +333,13 @@ def slim(cfg: Config, name: str, keep_snapshot: bool = False, purge: bool = Fals
         freed += size
         removed.append(label)
 
-    # 冷启动缓存：始终可删，首启会重建
-    for filename in ("cache.img", "cache.img.qcow2"):
-        candidate = root / filename
-        if candidate.is_file():
-            _drop(candidate, filename)
+    # 冷启动缓存：默认模式下可删，首启会重建。
+    # 保留快照时不能删——快照引用了 cache 分区，删掉会让快照加载失败退回冷启动。
+    if not keep_snapshot:
+        for filename in ("cache.img", "cache.img.qcow2"):
+            candidate = root / filename
+            if candidate.is_file():
+                _drop(candidate, filename)
 
     if keep_snapshot:
         return {"name": name, "freed_mb": round(freed / (1024**2), 1),

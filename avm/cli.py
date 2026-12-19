@@ -282,8 +282,11 @@ def cmd_slim(args: argparse.Namespace) -> int:
     print(f"\n合计回收 {total / 1024:.2f} GB / {total:.0f} MB")
     if blocked:
         print(f"以下实例仍在运行或文件被占用，未完全清理: {', '.join(blocked)}")
-    if not args.keep_snapshot and not args.purge:
-        print("提示: 快照文件已原地稀疏化，物理占用归零且下次启动会复用，不影响冷启动耗时")
+    if args.keep_snapshot:
+        print("提示: 保留快照模式不清理缓存（快照引用 cache 分区，删掉会导致快照不可用）"
+              "；如需回收空间请去掉 --keep-snapshot")
+    elif not args.purge:
+        print("提示: 已删除快速启动快照，下次启动为冷启动（实测约 62s）；要保留快速启动请加 --keep-snapshot")
     elif args.purge:
         print("提示: 已删除快照目录，下次启动为冷启动（实测 atd-2g 约 65s）")
     return 0
